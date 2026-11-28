@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kaggle-notebook-agent"
+version = "0.1.0"
+description = "A small Windows-first workflow for running local notebooks on Kaggle."
+requires-python = ">=3.11"
+dependencies = ["python-dotenv>=1.0"]
+
+[project.scripts]
+kaggle-notebook = "kaggle_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

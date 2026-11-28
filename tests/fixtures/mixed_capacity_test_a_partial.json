@@ -1,0 +1,60 @@
+{
+  "phase": "test-a-partial",
+  "observation_source": "Kaggle execution artifacts retrieved 2026-11-28; timestamps UTC",
+  "concurrent_execution_intervals": [
+    {
+      "run_id": "aa5c62ec-115d-42b4-8bba-4cd5e97eeebe",
+      "compute": "cpu",
+      "start_at": "2026-11-28T04:53:52.055163+00:00",
+      "end_at": "2026-11-28T05:03:52.085020+00:00"
+    },
+    {
+      "run_id": "cbb53e93-c645-4b8e-9d79-8bd353aaf236",
+      "compute": "cpu",
+      "start_at": "2026-11-28T04:53:59.166111+00:00",
+      "end_at": "2026-11-28T05:03:59.189434+00:00"
+    },
+    {
+      "run_id": "b9434bdd-1efd-4e5d-9823-309dfc9b7d09",
+      "compute": "cpu",
+      "start_at": "2026-11-28T04:54:09.177052+00:00",
+      "end_at": "2026-11-28T05:04:09.199434+00:00"
+    },
+    {
+      "run_id": "a9b68a93-05bd-4983-aa8b-a00e0340240d",
+      "compute": "cpu",
+      "start_at": "2026-11-28T04:54:19.326382+00:00",
+      "end_at": "2026-11-28T05:04:19.350067+00:00"
+    },
+    {
+      "run_id": "e66705de-d060-4235-8e18-926f70360d63",
+      "compute": "cpu",
+      "start_at": "2026-11-28T04:54:28.599492+00:00",
+      "end_at": "2026-11-28T05:04:28.629367+00:00"
+    },
+    {
+      "run_id": "4f0ef120-2483-4a4d-a9e5-fe561f828fe0",
+      "compute": "gpu",
+      "start_at": "2026-11-28T04:57:54.754130+00:00",
+      "end_at": "2026-11-28T05:08:00.884671+00:00",
+      "gpu_device_count": 2,
+      "devices": ["Tesla T4", "Tesla T4"]
+    }
+  ],
+  "queued_attempts_excluded_from_execution_count": [
+    {
+      "run_id": "2b8ca6dc-f96b-4a51-90f3-9e96d45258b8",
+      "compute": "gpu",
+      "status": "KernelWorkerStatus.QUEUED",
+      "execution_interval": null
+    }
+  ],
+  "actual_overlap": {
+    "start_at": "2026-11-28T04:57:54.754130+00:00",
+    "end_at": "2026-11-28T05:03:52.085020+00:00",
+    "cpu_concurrent_count": 5,
+    "gpu_concurrent_count": 1,
+    "total_concurrent_count": 6
+  },
+  "conclusion": "Five CPU and one T4x2 GPU notebook overlapped. This does not establish five CPU plus two GPU overlap. Test A is incomplete while the queued GPU attempt remains nonterminal."
+}
