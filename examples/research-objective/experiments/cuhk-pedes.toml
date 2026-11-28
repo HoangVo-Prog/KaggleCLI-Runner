@@ -1,0 +1,20 @@
+# Settings-only template. Supply authorized limits and the actual notebook variant.
+[experiment]
+name = "irra-two-dataset-example-cuhk-pedes"
+notebook = "../notebooks/cuhk-pedes.ipynb"
+compute = "gpu"
+gpu_type = "NvidiaTeslaT4"
+gpu_device_count = 2
+# runtime_limit_seconds = <approved positive integer>
+# gpu_budget_device_hours = <approved cumulative device-hours>
+# gpu_budget_task_id = "<authorized unique task ID>"
+# queue_timeout_seconds = <approved positive integer; otherwise runtime limit>
+queue_retry_limit = 3
+visibility = "private"
+# Existing clone/install path needs internet; enable only when authorized.
+internet = false
+# Proposed contract; replace with the actual required stable output filenames.
+expected_outputs = ["execution-result.json"]
+
+[[datasets]]
+url = "https://www.kaggle.com/datasets/hoanggv/tbps-benchmark"

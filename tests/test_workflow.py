@@ -54,6 +54,60 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(metadata["dataset_sources"], ["owner/data"])
         self.assertEqual(metadata["model_sources"], ["owner/model/instance/version"])
 
+    def test_prepare_rejects_same_kernel_collision_until_prior_attempt_is_resolved(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "unresolved local attempt"):
+            self.prepare()
+
+    def test_terminal_kernel_collision_cannot_create_a_new_experiment_identity(self):
+        cli.save({"run_id": "old-target", "kernel": "tester/smoke-run", "experiment_id": "old-condition",
+                  "state": "remote_completed", "observations": [
+                      {"operation": "status", "status": "KernelWorkerStatus.COMPLETE"}]})
+        with self.assertRaisesRegex(ValueError, "another experiment identity"):
+            cli.assert_kernel_available("tester/smoke-run", experiment_id="new-condition")
+
+    @patch("kaggle_agent.cli.run_cli")
+    def test_submit_rejects_notebook_drift_before_push(self, run_cli):
+        run = self.prepare()
+        Path(run["execution_copy"]).write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Prepared notebook copy changed"):
+            cli.submit(argparse.Namespace(run_id=run["run_id"], local_timeout=1))
+        run_cli.assert_not_called()
+
+    @patch("kaggle_agent.cli.authenticated_owner", return_value="tester")
+    def test_experiment_settings_drift_is_rejected_before_submission(self, owner):
+        config = self.source.parent / "condition.toml"
+        config.write_text('[experiment]\nname="Condition One"\nnotebook="input.ipynb"\ncompute="cpu"\n', encoding="utf-8")
+        run = cli.prepare_experiment(argparse.Namespace(config=str(config), recovery_note=None))
+        config.write_text(config.read_text(encoding="utf-8").replace("Condition One", "Condition Two"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Experiment settings changed"):
+            cli.submit(argparse.Namespace(run_id=run["run_id"], local_timeout=1))
+
+    def test_relocated_config_keeps_legacy_budget_identity_and_attempt_history(self):
+        first_dir = self.source.parent / "objective-a"
+        second_dir = self.source.parent / "objective-b"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        (first_dir / "input.ipynb").write_bytes(self.source.read_bytes())
+        (second_dir / "input.ipynb").write_bytes(self.source.read_bytes())
+        body = ('[experiment]\nname="Relocatable Condition"\nnotebook="input.ipynb"\ncompute="gpu"\n'
+                'gpu_type="NvidiaTeslaT4"\ngpu_device_count=2\nruntime_limit_seconds=900\n'
+                'gpu_budget_device_hours=0.5\n')
+        original = first_dir / "condition.toml"
+        relocated = second_dir / "condition.toml"
+        original.write_text(body, encoding="utf-8")
+        relocated.write_text(body, encoding="utf-8")
+        legacy_id = cli.hashlib.sha256(str(original.resolve()).casefold().encode("utf-8")).hexdigest()[:24]
+        cli.save({"run_id": "legacy-budget", "experiment_config": str(original.resolve()),
+                  "experiment_name": "Relocatable Condition", "experiment_id": legacy_id,
+                  "compute": "gpu", "kernel": "tester/relocatable-condition", "state": "remote_completed",
+                  "gpu_budget": {"reservation_device_hours": 0.0, "settled_device_hours": 0.5}})
+        self.assertEqual(cli.experiment_identity(relocated), legacy_id)
+        self.assertEqual([run["run_id"] for run in cli.experiment_attempts(relocated)], ["legacy-budget"])
+        budget = cli.experiment_gpu_budget_projection(relocated, cli.experiment_attempts(relocated))
+        self.assertEqual(budget["experiment_settled_device_hours"], 0.5)
+        self.assertEqual(budget["experiment_remaining_unreserved_device_hours"], 0.0)
+
     @patch("kaggle_agent.cli.run_cli")
     def test_ambiguous_push_is_persisted_and_cannot_be_repeated(self, run_cli):
         run = self.prepare()
@@ -220,6 +274,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(document["runtime"]["phase1_status"], "complete")
         self.assertEqual(document["runtime"]["phase2_status"], "complete")
         self.assertEqual(document["runtime"]["attempt_count"], 1)
+        sibling = {"run_id": "older-uncertain", "kernel": "tester/complete-run", "state": "uncertain",
+                   "observations": [], "submission": {"outcome": "unknown"}}
+        cli.save(sibling)
+        runtime = cli.write_experiment_runtime(config, [cli.load("complete-run")])
+        self.assertEqual(runtime["phase2_status"], "incomplete")
+
+    def test_unrelated_execution_artifact_does_not_establish_phase_one(self):
+        config = self.source.parent / "artifact-objective.toml"
+        config.write_text('[experiment]\nname="Artifact Objective"\nnotebook="input.ipynb"\ncompute="cpu"\nexpected_outputs=["result.json"]\n', encoding="utf-8")
+        output_dir = cli.DATA / "outputs" / "target-run"
+        output_dir.mkdir(parents=True)
+        (output_dir / "result.json").write_text(json.dumps({
+            "run_id": "different-run", "status": "complete", "execution_start_at": "2026-11-28T00:01:00Z"
+        }), encoding="utf-8")
+        run = {"run_id": "target-run", "created_at": "2026-11-28T00:00:00+00:00", "state": "remote_completed",
+               "experiment_config": str(config), "experiment_id": "artifact-objective", "kernel": "tester/target",
+               "version": 1, "outputs": str(output_dir), "expected_outputs": ["result.json"],
+               "observations": [{"operation": "output", "result": {"exit_code": 0},
+                                 "files": [{"path": "result.json", "size_bytes": (output_dir / "result.json").stat().st_size,
+                                            "sha256": cli.digest(output_dir / "result.json")}],
+                                 "expected_outputs": {"verified": True}}]}
+        runtime = cli.write_experiment_runtime(config, [run])
+        self.assertEqual(runtime["phase1_status"], "not_established")
+
+    def test_exit_zero_upstream_error_is_not_log_evidence(self):
+        observation = {"result": {"exit_code": 0, "stdout": "Error: could not fetch kernel logs"}}
+        self.assertFalse(cli.logs_have_content({}, None, observation))
 
     def test_remote_complete_without_inspection_is_not_phase_two_complete(self):
         root = self.source.parent
@@ -244,8 +325,10 @@ class WorkflowTests(unittest.TestCase):
         config.write_text('[experiment]\nname="Recovery Test"\nnotebook="input.ipynb"\ncompute="cpu"\nexpected_outputs=["result.json"]\n', encoding="utf-8")
         output_dir = cli.DATA / "outputs" / "recovery-run-2"
         output_dir.mkdir(parents=True)
-        (output_dir / "result.json").write_text('{"status":"complete"}', encoding="utf-8")
-        (output_dir / "kernel.log").write_text("recovered\n", encoding="utf-8")
+        result_file = output_dir / "result.json"
+        log_file = output_dir / "kernel.log"
+        result_file.write_text('{"status":"complete"}', encoding="utf-8")
+        log_file.write_text("recovered\n", encoding="utf-8")
         base = {"experiment_config": str(config), "experiment_id": "same-experiment", "compute": "cpu",
                 "expected_outputs": ["result.json"], "attachments": {"datasets": [], "models": []}}
         failed = {**base, "run_id": "recovery-run-1", "created_at": "2026-11-28T00:00:00+00:00",
@@ -265,7 +348,11 @@ class WorkflowTests(unittest.TestCase):
                          {"operation": "status", "status": "KernelWorkerStatus.RUNNING", "at": "2026-11-28T00:03:00+00:00"},
                          {"operation": "status", "status": "KernelWorkerStatus.COMPLETE", "at": "2026-11-28T00:10:00+00:00"},
                          {"operation": "output", "at": "2026-11-28T00:11:00+00:00",
-                          "files": [{"path": "kernel.log"}, {"path": "result.json"}],
+                          "result": {"exit_code": 0},
+                          "files": [
+                              {"path": "kernel.log", "size_bytes": log_file.stat().st_size, "sha256": cli.digest(log_file)},
+                              {"path": "result.json", "size_bytes": result_file.stat().st_size, "sha256": cli.digest(result_file)},
+                          ],
                           "expected_outputs": {"verified": True}},
                      ]}
         runtime = cli.write_experiment_runtime(config, [failed, recovered])

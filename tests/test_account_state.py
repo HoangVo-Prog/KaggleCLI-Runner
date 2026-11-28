@@ -242,7 +242,7 @@ class AccountStateTests(unittest.TestCase):
                 output_dir = root / ".kaggle-agent" / "outputs" / "gpu-run"
                 output_dir.mkdir(parents=True)
                 artifact = output_dir / "result.json"
-                artifact.write_text(json.dumps({"run_id": "gpu-probe", "status": "complete",
+                artifact.write_text(json.dumps({"run_id": "gpu-run", "status": "complete",
                                                 "work_seconds_observed": 600}), encoding="utf-8")
                 run = {"run_id": "gpu-run", "experiment_config": str(config), "created_at": "2026-11-27",
                        "state": "remote_kernelworkerstatus.complete", "kernel": "tester/gpu", "version": 1,
@@ -254,6 +254,10 @@ class AccountStateTests(unittest.TestCase):
                 self.assertEqual(runtime["output_verification_status"], "verified")
                 self.assertEqual(runtime["submission_timestamp"], "accepted")
                 self.assertIn(str(artifact), runtime["downloaded_output_paths"])
+                artifact.write_text(json.dumps({"run_id": "unrelated-run", "status": "complete",
+                                                "work_seconds_observed": 600}), encoding="utf-8")
+                runtime = cli.write_experiment_runtime(config, [run])
+                self.assertEqual(runtime["execution_duration_seconds"], "unknown")
             finally:
                 cli.RUNS, cli.ROOT = old_runs, old_root
 

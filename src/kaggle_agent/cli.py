@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -35,6 +35,11 @@ AUTH_METHOD_RE = re.compile(r"(?m)^- auth_method:\s*(\S+)\s*$")
 SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+"),
     re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*)\S+"),
+)
+UPSTREAM_ERROR_LINE_RE = re.compile(
+    r"(?im)^\s*(?:error\s*:|kernel\s+(?:logs?|output|push)\s+error\b|"
+    r"failed\s+to\s+(?:get|fetch|download)\b|unable\s+to\s+(?:get|fetch|download)\b|"
+    r"could\s+not\s+(?:get|fetch|download)\b)"
 )
 
 
@@ -277,6 +282,129 @@ def save(run: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
+@contextmanager
+def kernel_lock(kernel: str):
+    """Serialize preparation and submission decisions for one remote target."""
+    lock_dir = DATA / "target-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / (hashlib.sha256(kernel.casefold().encode("utf-8")).hexdigest() + ".lock")
+    with lock_path.open("a+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def kernel_attempts(kernel: str) -> list[dict[str, Any]]:
+    if not RUNS.exists():
+        return []
+    result = []
+    for record_path in RUNS.glob("*.json"):
+        try:
+            run = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot safely inspect local attempt record {record_path.name}: {exc}") from None
+        if str(run.get("kernel", "")).casefold() == kernel.casefold():
+            result.append(run)
+    return result
+
+
+def attempt_is_resolved(run: dict[str, Any]) -> bool:
+    statuses = [item.get("status", "") for item in run.get("observations", []) if item.get("operation") == "status"]
+    if any(normalized_remote_state(status) in {"completed", "failed", "cancellation_acknowledged", "cancelled"}
+           for status in statuses):
+        return True
+    return run.get("state") in {
+        "rejected_commit_limit", "held_no_submission_after_capacity_rejection", "superseded_duplicate_preparation"
+    }
+
+
+def assert_kernel_available(kernel: str, exclude_run_id: str | None = None,
+                           experiment_id: str | None = None) -> None:
+    attempts = kernel_attempts(kernel)
+    if experiment_id:
+        other_identities = {str(run.get("experiment_id")) for run in attempts
+                            if run.get("experiment_id") and run.get("experiment_id") != experiment_id}
+        if other_identities:
+            raise ValueError(f"Kernel {kernel} is already associated with another experiment identity; choose a unique name")
+    conflicts = [run for run in attempts
+                 if run.get("run_id") != exclude_run_id and not attempt_is_resolved(run)]
+    if conflicts:
+        summary = ", ".join(f"{run.get('run_id')} ({run.get('state')})" for run in conflicts)
+        raise ValueError(f"Kernel {kernel} has an unresolved local attempt; reconcile it before reuse: {summary}")
+
+
+def verify_prepared_integrity(run: dict[str, Any]) -> None:
+    copy_path = Path(run["execution_copy"])
+    metadata_path = Path(run["workdir"]) / "kernel-metadata.json"
+    if not copy_path.is_file() or digest(copy_path) != run.get("notebook_sha256"):
+        raise ValueError("Prepared notebook copy changed or is missing; create a fresh attempt after reconciliation")
+    source_path = Path(run["notebook"])
+    if not source_path.is_file() or digest(source_path) != run.get("notebook_sha256"):
+        raise ValueError("Source notebook changed after preparation; prepare a new traceable attempt")
+    if run.get("experiment_config"):
+        config_path = Path(run["experiment_config"])
+        if not config_path.is_file() or digest_experiment_settings(config_path) != run.get("experiment_config_sha256"):
+            raise ValueError("Experiment settings changed after preparation; prepare a new traceable attempt")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if metadata.get("id", "").casefold() != run["kernel"].casefold():
+        raise ValueError("Prepared Kaggle kernel metadata changed after preparation")
+    expected_hash = run.get("kernel_metadata_sha256")
+    if expected_hash and digest(metadata_path) != expected_hash:
+        raise ValueError("Prepared Kaggle settings changed after preparation")
+
+
+def output_observation_is_current(run: dict[str, Any], observation: dict[str, Any] | None) -> bool:
+    if not observation or observation.get("result", {}).get("exit_code") != 0 or not run.get("outputs"):
+        return False
+    if upstream_error_response(observation.get("result", {})):
+        return False
+    root = Path(run["outputs"])
+    manifest = {item.get("path"): item for item in observation.get("files", [])}
+    if not manifest:
+        return False
+    expected = run.get("expected_outputs", [])
+    if not expected or any(name not in manifest for name in expected):
+        return False
+    meaningful_file = False
+    for relative, item in manifest.items():
+        path = root / str(relative)
+        if not path.is_file() or path.stat().st_size != item.get("size_bytes") or digest(path) != item.get("sha256"):
+            return False
+        if path.stat().st_size and path.suffix.lower() != ".log":
+            meaningful_file = True
+    return meaningful_file and all(manifest[name].get("size_bytes", 0) > 0 for name in expected)
+
+
+def logs_have_content(run: dict[str, Any], output_observation: dict[str, Any] | None,
+                      logs_observation: dict[str, Any] | None) -> bool:
+    if logs_observation and logs_observation.get("result", {}).get("exit_code") == 0:
+        result = logs_observation.get("result", {})
+        if result.get("stdout", "").strip() and not upstream_error_response(result):
+            return True
+    if output_observation and output_observation.get("result", {}).get("exit_code") == 0:
+        root = Path(run.get("outputs", ""))
+        for item in output_observation.get("files", []):
+            if str(item.get("path", "")).lower().endswith(".log") and item.get("size_bytes", 0) > 0:
+                path = root / item["path"]
+                if path.is_file() and path.stat().st_size == item["size_bytes"] and digest(path) == item.get("sha256"):
+                    return True
+    return False
+
+
+def upstream_error_response(result: dict[str, Any]) -> bool:
+    text = "\n".join(str(result.get(key, "")) for key in ("stdout", "stderr"))
+    return bool(UPSTREAM_ERROR_LINE_RE.search(text))
+
+
 def load(run_id: str) -> dict[str, Any]:
     path = RUNS / f"{run_id}.json"
     if not path.is_file():
@@ -413,9 +541,25 @@ def read_experiment(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def prepare_experiment(args: argparse.Namespace) -> dict[str, Any]:
+    _, config = read_experiment(Path(args.config))
+    owner = authenticated_owner()
+    slug = re.sub(r"[^a-z0-9-]+", "-", config["experiment"]["name"].lower()).strip("-")[:50]
+    if not slug:
+        raise ValueError("Experiment name cannot be converted to a Kaggle kernel slug")
+    kernel = kernel_slug(f"{owner}/{slug}")
+    with kernel_lock(kernel):
+        assert_kernel_available(kernel, experiment_id=experiment_identity(Path(args.config).expanduser().resolve()))
+        return _prepare_experiment_locked(args, kernel)
+
+
+def _prepare_experiment_locked(args: argparse.Namespace, locked_kernel: str) -> dict[str, Any]:
     config_path, config = read_experiment(Path(args.config))
+    original_settings_hash = digest_experiment_settings(config_path)
     exp = config["experiment"]
     owner = authenticated_owner()
+    current_slug = re.sub(r"[^a-z0-9-]+", "-", exp["name"].lower()).strip("-")[:50]
+    if kernel_slug(f"{owner}/{current_slug}").casefold() != locked_kernel.casefold():
+        raise ValueError("Experiment name changed during preparation; retry after reviewing the target kernel")
     dataset_refs: list[str] = []
     model_refs: list[str] = []
     validation: list[dict[str, Any]] = []
@@ -456,6 +600,9 @@ def prepare_experiment(args: argparse.Namespace) -> dict[str, Any]:
     workdir.mkdir(parents=True, exist_ok=False)
     copy_path = workdir / "notebook.ipynb"
     shutil.copy2(notebook, copy_path)
+    notebook_digest = digest(notebook)
+    if digest(copy_path) != notebook_digest:
+        raise ValueError("Source notebook changed while it was being prepared")
     slug = re.sub(r"[^a-z0-9-]+", "-", exp["name"].lower()).strip("-")[:50]
     if not slug:
         raise ValueError("Experiment name cannot be converted to a Kaggle kernel slug")
@@ -473,7 +620,6 @@ def prepare_experiment(args: argparse.Namespace) -> dict[str, Any]:
     visibility = exp.get("visibility", "private")
     metadata["is_private"] = visibility == "private"
     (workdir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    notebook_digest = digest(notebook)
     run = {
         "schema_version": 2, "run_id": run_id, "created_at": now(), "updated_at": now(),
         "state": "prepared", "experiment_name": exp["name"], "experiment_config": str(config_path),
@@ -482,6 +628,8 @@ def prepare_experiment(args: argparse.Namespace) -> dict[str, Any]:
         "kernel": kernel, "version": None, "owner": owner,
         "notebook": str(notebook), "notebook_sha256": notebook_digest,
         "execution_copy": str(copy_path), "workdir": str(workdir),
+        "execution_copy_sha256": digest(copy_path),
+        "kernel_metadata_sha256": digest(workdir / "kernel-metadata.json"),
         "compute": exp.get("compute", "cpu"), "internet": exp.get("internet", False),
         "gpu_device_count": exp.get("gpu_device_count", 0),
         "runtime_limit_seconds": exp.get("runtime_limit_seconds"),
@@ -517,6 +665,8 @@ def prepare_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "previous_notebook_sha256": previous_attempt.get("notebook_sha256") if previous_attempt else None,
             "notebook_sha256": notebook_digest,
         }
+    if digest_experiment_settings(config_path) != original_settings_hash:
+        raise ValueError("Experiment settings changed while the attempt was being prepared")
     save(run)
     return run
 
@@ -531,18 +681,40 @@ def digest_experiment_settings(path: Path) -> str:
 
 
 def experiment_identity(path: Path) -> str:
-    """Stable local identity for all attempts prepared from one experiment path."""
-    return hashlib.sha256(str(path.expanduser().resolve()).casefold().encode("utf-8")).hexdigest()[:24]
+    """Use the stable condition name, adopting legacy path identities when present."""
+    resolved = path.expanduser().resolve()
+    document = tomllib.loads(resolved.read_text(encoding="utf-8"))
+    name = str(document.get("experiment", {}).get("name", "")).strip().casefold()
+    config_path = str(resolved).casefold()
+    legacy_ids: set[str] = set()
+    if RUNS.exists():
+        for record_path in RUNS.glob("*.json"):
+            try:
+                run = json.loads(record_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raise ValueError(f"Cannot safely establish experiment identity from {record_path.name}") from None
+            same_name = str(run.get("experiment_name", "")).strip().casefold() == name
+            same_path = str(run.get("experiment_config", "")).casefold() == config_path
+            if (same_name or same_path) and run.get("experiment_id"):
+                legacy_ids.add(str(run["experiment_id"]))
+    if len(legacy_ids) > 1:
+        raise ValueError("Multiple historical identities match this experiment; reconcile records before continuing")
+    if legacy_ids:
+        return next(iter(legacy_ids))
+    return hashlib.sha256(("experiment-name:" + name).encode("utf-8")).hexdigest()[:24]
 
 
 def experiment_attempts(path: Path) -> list[dict[str, Any]]:
     if not RUNS.exists():
         return []
     target = str(path.resolve()).casefold()
+    document = tomllib.loads(path.read_text(encoding="utf-8"))
+    name = str(document.get("experiment", {}).get("name", "")).strip().casefold()
     result = []
     for record_path in sorted(RUNS.glob("*.json")):
         run = json.loads(record_path.read_text(encoding="utf-8"))
-        if str(run.get("experiment_config", "")).casefold() == target:
+        if (str(run.get("experiment_config", "")).casefold() == target
+                or str(run.get("experiment_name", "")).strip().casefold() == name):
             result.append(run)
     return result
 
@@ -625,7 +797,10 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
                 artifact = json.loads((Path(latest["outputs"]) / file["path"]).read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if artifact.get("run_id") and artifact.get("status") == "complete":
+            if (artifact.get("run_id") == latest.get("run_id")
+                    and artifact.get("status") == "complete"
+                    and (not artifact.get("kernel") or artifact.get("kernel").casefold() == latest.get("kernel", "").casefold())
+                    and (artifact.get("version") is None or artifact.get("version") == latest.get("version"))):
                 execution_duration = artifact.get("work_seconds_observed", execution_duration)
                 break
     runtime = {
@@ -655,7 +830,8 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
     establishment_evidence = []
     for attempt in attempts:
         first_running = next((item for item in attempt.get("observations", [])
-                              if item.get("operation") == "status" and item.get("status") == "KernelWorkerStatus.RUNNING"), None)
+                              if item.get("operation") == "status" and item.get("status") == "KernelWorkerStatus.RUNNING"
+                              and attempt.get("version") is not None and attempt.get("kernel")), None)
         artifact_start = None
         output_observation = next((item for item in reversed(attempt.get("observations", []))
                                    if item.get("operation") == "output" and item.get("expected_outputs", {}).get("verified")), None)
@@ -667,7 +843,9 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
                     artifact = json.loads((Path(attempt["outputs"]) / file["path"]).read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                if artifact.get("execution_start_at"):
+                if (artifact.get("run_id") == attempt.get("run_id") and artifact.get("execution_start_at")
+                        and (not artifact.get("kernel") or artifact.get("kernel").casefold() == attempt.get("kernel", "").casefold())
+                        and (artifact.get("version") is None or artifact.get("version") == attempt.get("version"))):
                     artifact_start = artifact["execution_start_at"]
                     break
         if first_running or artifact_start:
@@ -682,16 +860,19 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
     latest_validation = (latest or {}).get("validation") or {}
     latest_output = next((item for item in reversed(obs) if item.get("operation") == "output"), None)
     latest_logs = next((item for item in reversed(obs) if item.get("operation") == "logs"), None)
-    log_downloaded = bool(latest_output and any(
-        str(item.get("path", "")).lower().endswith(".log") for item in latest_output.get("files", [])
-    )) or bool(latest_logs and latest_logs.get("result", {}).get("exit_code") == 0)
+    log_downloaded = logs_have_content(latest, latest_output, latest_logs) if latest else False
     latest_status_observation = next((item for item in reversed(latest.get("observations", []))
                                       if item.get("operation") == "status"), None) if latest else None
     completed_status = bool(latest_status_observation
                             and latest_status_observation.get("status") == "KernelWorkerStatus.COMPLETE")
+    no_unresolved_kernel_attempts = bool(latest) and all(
+        attempt.get("run_id") == latest.get("run_id") or attempt_is_resolved(attempt)
+        for attempt in kernel_attempts(latest.get("kernel", ""))
+    )
     phase2_complete = bool(
         latest and completed_status and log_downloaded
-        and latest_output and latest_output.get("expected_outputs", {}).get("verified")
+        and output_observation_is_current(latest, latest_output)
+        and no_unresolved_kernel_attempts
         and (latest.get("submission") or {}).get("outcome") != "uncertain"
         and not latest.get("errors")
         and latest_validation.get("outcome") == "success"
@@ -710,7 +891,7 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
         "phase2_successful_final_attempt": phase2_complete,
         "phase2_logs_downloaded": log_downloaded,
         "phase2_logs_inspected": bool(latest_validation.get("logs_inspected")),
-        "phase2_outputs_downloaded_and_verified": bool(latest_output and latest_output.get("expected_outputs", {}).get("verified")),
+        "phase2_outputs_downloaded_and_verified": output_observation_is_current(latest, latest_output) if latest else False,
         "phase2_outputs_inspected": bool(latest_validation.get("outputs_inspected")),
         "phase2_environment_verified": bool(latest_validation.get("environment_verified")),
         "phase2_resources_accessible": latest_validation.get("resources_accessible", "unknown"),
@@ -909,6 +1090,14 @@ def account_command(args: argparse.Namespace) -> int:
 
 
 def prepare(args: argparse.Namespace) -> dict[str, Any]:
+    kernel = kernel_slug(args.kernel)
+    experiment_id = hashlib.sha256(f"direct:{kernel.casefold()}".encode("utf-8")).hexdigest()[:24]
+    with kernel_lock(kernel):
+        assert_kernel_available(kernel, experiment_id=experiment_id)
+        return _prepare_direct_locked(args)
+
+
+def _prepare_direct_locked(args: argparse.Namespace) -> dict[str, Any]:
     notebook = Path(args.notebook).expanduser().resolve()
     if not notebook.is_file() or notebook.suffix.lower() != ".ipynb":
         raise ValueError("Input must be an existing .ipynb file")
@@ -942,6 +1131,9 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     workdir.mkdir(parents=True, exist_ok=False)
     copy_path = workdir / "notebook.ipynb"
     shutil.copy2(notebook, copy_path)
+    original_notebook_digest = digest(notebook)
+    if digest(copy_path) != original_notebook_digest:
+        raise ValueError("Source notebook changed while it was being prepared")
     metadata = {
         "id": kernel,
         "title": args.title,
@@ -970,9 +1162,11 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
         "kernel": kernel,
         "version": None,
         "notebook": str(notebook),
-        "notebook_sha256": digest(notebook),
+        "notebook_sha256": original_notebook_digest,
         "execution_copy": str(copy_path),
         "workdir": str(workdir),
+        "execution_copy_sha256": digest(copy_path),
+        "kernel_metadata_sha256": digest(workdir / "kernel-metadata.json"),
         "compute": args.compute,
         "internet": args.internet,
         "runtime_limit_seconds": runtime_limit,
@@ -1001,6 +1195,16 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def submit(args: argparse.Namespace) -> dict[str, Any]:
+    run = load(args.run_id)
+    with kernel_lock(run["kernel"]):
+        assert_kernel_available(run["kernel"], exclude_run_id=run["run_id"],
+                                experiment_id=run.get("experiment_id"))
+        if run.get("state") == "prepared":
+            verify_prepared_integrity(run)
+        return _submit_locked(args)
+
+
+def _submit_locked(args: argparse.Namespace) -> dict[str, Any]:
     run = load(args.run_id)
     if run["state"] != "prepared":
         raise ValueError(
@@ -1344,24 +1548,8 @@ def validate_run(args: argparse.Namespace) -> dict[str, Any]:
                        if item.get("operation") == "output" and item.get("result", {}).get("exit_code") == 0), None)
     logs_obs = next((item for item in reversed(observations)
                      if item.get("operation") == "logs" and item.get("result", {}).get("exit_code") == 0), None)
-    log_file_present = bool(output_obs and any(
-        str(item.get("path", "")).lower().endswith(".log") for item in output_obs.get("files", [])
-    ))
-    logs_retrieved = bool(logs_obs or log_file_present)
-    expected = run.get("expected_outputs", [])
-    outputs_verified = bool(not expected)
-    if expected and output_obs and output_obs.get("expected_outputs", {}).get("verified") and run.get("outputs"):
-        manifest = {item.get("path"): item for item in output_obs.get("files", [])}
-        outputs_verified = True
-        for name in expected:
-            item = manifest.get(name)
-            local_path = Path(run["outputs"]) / name
-            if not item or not local_path.is_file():
-                outputs_verified = False
-                break
-            if local_path.stat().st_size != item.get("size_bytes") or digest(local_path) != item.get("sha256"):
-                outputs_verified = False
-                break
+    logs_retrieved = logs_have_content(run, output_obs, logs_obs)
+    outputs_verified = output_observation_is_current(run, output_obs)
     attachments = run.get("attachments", {})
     has_resources = bool(attachments.get("datasets") or attachments.get("models"))
     resources_accessible: bool | str = True if args.resources_accessible else ("not_applicable" if not has_resources else False)
