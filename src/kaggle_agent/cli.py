@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import errno
 import hashlib
 import json
 import math
@@ -41,6 +42,7 @@ UPSTREAM_ERROR_LINE_RE = re.compile(
     r"failed\s+to\s+(?:get|fetch|download)\b|unable\s+to\s+(?:get|fetch|download)\b|"
     r"could\s+not\s+(?:get|fetch|download)\b)"
 )
+RUNTIME_TABLE_RE = re.compile(rb"\r?\n\[runtime\]\r?\n")
 
 
 def now() -> str:
@@ -295,7 +297,14 @@ def kernel_lock(kernel: str):
             stream.flush()
         stream.seek(0)
         import msvcrt
-        msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        while True:
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EDEADLK}:
+                    raise
+                time.sleep(0.05)
         try:
             yield
         finally:
@@ -680,10 +689,7 @@ def _prepare_experiment_locked(args: argparse.Namespace, locked_kernel: str) -> 
 
 def digest_experiment_settings(path: Path) -> str:
     """Hash user-defined TOML bytes while excluding the generated [runtime] table."""
-    content = path.read_bytes()
-    marker = b"\n[runtime]\n"
-    if marker in content:
-        content = content.split(marker, 1)[0]
+    content = RUNTIME_TABLE_RE.split(path.read_bytes(), maxsplit=1)[0]
     return hashlib.sha256(content).hexdigest()
 
 
@@ -932,21 +938,21 @@ def write_experiment_runtime(path: Path, attempts: list[dict[str, Any]]) -> dict
         blockers.append("queue timeout reached; safe cancellation cannot be verified because no kernel session id is exposed")
     runtime["current_blockers_json"] = json.dumps(blockers, ensure_ascii=False)
     runtime["gpu_budget"] = experiment_gpu_budget_projection(path, attempts)
-    raw = path.read_bytes()
-    marker = b"\n[runtime]\n"
-    if marker in raw:
-        raw = raw.split(marker, 1)[0]
-    block = "\n[runtime]\n" + "".join(
-        f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+    raw = RUNTIME_TABLE_RE.split(path.read_bytes(), maxsplit=1)[0]
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    lines = [b"[runtime]"]
+    lines.extend(
+        f"{key} = {json.dumps(value, ensure_ascii=False)}".encode("utf-8")
         for key, value in runtime.items() if not isinstance(value, dict)
     )
     for table, values in runtime.items():
         if isinstance(values, dict):
-            block += f"\n[runtime.{table}]\n" + "".join(
-                f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items()
-            )
+            lines.append(f"[runtime.{table}]".encode("utf-8"))
+            lines.extend(f"{key} = {json.dumps(value, ensure_ascii=False)}".encode("utf-8")
+                         for key, value in values.items())
+    block = newline + newline.join(lines) + newline
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(raw + block.encode("utf-8"))
+    temporary.write_bytes(raw + block)
     os.replace(temporary, path)
     return runtime
 

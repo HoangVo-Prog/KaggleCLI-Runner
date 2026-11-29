@@ -15,6 +15,7 @@ class FakeRunner:
         self.DATA=root/'.kaggle-agent'; self.RUNS=self.DATA/'runs'; self.RUNS.mkdir(parents=True)
         self.prepare_experiment=Mock(side_effect=AssertionError('unexpected remote call'))
         self.submit=Mock(side_effect=AssertionError('unexpected remote call'))
+        self.observe=Mock(side_effect=AssertionError('unexpected remote call'))
     digest=staticmethod(lambda p:hashlib.sha256(p.read_bytes()).hexdigest())
     sanitize=staticmethod(lambda x:x)
     kernel_lock=staticmethod(lambda _:nullcontext())
@@ -105,6 +106,17 @@ authorized={{compute="cpu",internet=false,visibility="private",runtime_limit_sec
         for names in ((),('alpha','alpha'),('alpha','missing')):
             self.manifest(names=names)
             with self.assertRaises((ValueError,OSError)): self.register()
+    def test_first_registration_rejects_unreconciled_latest_legacy_notebook(self):
+        config=self.root/'alpha.toml'
+        run={'run_id':'test-run','created_at':'2026-01-02T00:00:00Z',
+             'experiment_id':self.r.experiment_identity(config),
+             'experiment_config':str(config),'experiment_name':'test-alpha',
+             'notebook_sha256':'a'*64,'state':'remote_failed','compute':'cpu'}
+        self.r.save(run)
+        content=self.path.read_text().replace('condition="alpha"','condition="alpha"\nlegacy_attempts=["test-run"]')
+        self.path.write_text(content)
+        with self.assertRaisesRegex(ValueError,'Latest historical attempt notebook differs'):
+            self.register()
     def test_no_silent_removal(self):
         self.register(); self.manifest(revision=2,names=('alpha',))
         with self.assertRaisesRegex(ValueError,'remove'): self.register()
@@ -129,6 +141,42 @@ authorized={{compute="cpu",internet=false,visibility="private",runtime_limit_sec
         record=self.register(); old=self.plan()['actions'][0]['action_id']; self.run_record(record)
         with self.assertRaisesRegex(ValueError,'Stale'): v5.step(self.r,record['id'],30,old,True)
         self.r.submit.assert_not_called()
+    def test_execute_delegates_current_binding_to_runner_preparation(self):
+        record=self.register(); self.r.prepare_experiment.side_effect=None; self.r.prepare_experiment.return_value={'run_id':'prepared-run'}
+        action=self.plan()['actions'][0]
+        result=v5.step(self.r,record['id'],30,action['action_id'],True)
+        self.assertEqual(result['executed']['kind'],'PREPARE_EXPERIMENT')
+        args=self.r.prepare_experiment.call_args.args[0]
+        self.assertEqual(args.objective_binding,v5.binding(record,record['entries'][0]))
+        self.assertEqual(Path(args.config),Path(record['entries'][0]['config']))
+        self.r.submit.assert_not_called()
+    def test_completed_attempt_retrieves_outputs_without_resubmitting(self):
+        record=self.register(); run=self.run_record(record,'remote_completed','COMPLETE')
+        action=next(a for a in self.plan()['actions'] if a['experiment_id']==record['entries'][0]['id'])
+        self.assertEqual(action['kind'],'COLLECT_OUTPUTS')
+        self.r.observe.side_effect=None; self.r.observe.return_value=run
+        v5.step(self.r,record['id'],30,action['action_id'],True)
+        self.assertEqual(self.r.observe.call_args.args[1],'output')
+        self.r.submit.assert_not_called()
+    def test_interrupted_submission_is_manual_reconciliation_only(self):
+        record=self.register(); run=self.run_record(record,'submitting',version=None)
+        action=next(a for a in self.plan()['actions'] if a['experiment_id']==record['entries'][0]['id'])
+        self.assertEqual(action['kind'],'RECONCILE_ATTEMPT')
+        self.assertIn('never repeat',action['reason'])
+        self.r.submit.assert_not_called()
+    def test_confirmed_queue_cancellation_uses_bounded_retry_without_science_repair(self):
+        record=self.register(); run=self.run_record(record,'remote_failed','CANCEL_ACKNOWLEDGED')
+        run['queue']={'timeout_reached':True,'retry_count':0,'retry_limit':2,'cancellation_status':'unavailable_session_identity'}
+        self.r.save(run)
+        action=next(a for a in self.plan()['actions'] if a['experiment_id']==record['entries'][0]['id'])
+        self.assertEqual(action['kind'],'DIAGNOSE_AND_REPAIR')
+        run['queue']['cancellation_status']='acknowledged'; self.r.save(run)
+        action=next(a for a in self.plan()['actions'] if a['experiment_id']==record['entries'][0]['id'])
+        self.assertEqual(action['kind'],'PREPARE_EXPERIMENT')
+        run['queue']['retry_count']=2; self.r.save(run)
+        action=next(a for a in self.plan()['actions'] if a['experiment_id']==record['entries'][0]['id'])
+        self.assertEqual(action['kind'],'REPORT_BLOCKER')
+        self.assertIn('Queue retry limit exhausted',action['reason'])
     def test_complete_without_running_or_validation(self):
         record=self.register(); self.run_record(record,'remote_completed','COMPLETE'); self.assertFalse(self.plan()['objective_complete']); self.assertFalse(self.plan()['experiments'][0]['phase1'])
     def test_wrong_version(self):

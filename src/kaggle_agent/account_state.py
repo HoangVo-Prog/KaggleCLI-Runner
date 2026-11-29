@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import errno
 import math
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -476,7 +478,14 @@ def gpu_budget_lock(path: Path | None = None):
             stream.flush()
         stream.seek(0)
         import msvcrt
-        msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        while True:
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EDEADLK}:
+                    raise
+                time.sleep(0.05)
         try:
             yield
         finally:

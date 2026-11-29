@@ -1,13 +1,16 @@
 import argparse
 import contextlib
+import errno
 import io
 import json
 import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from kaggle_agent import cli
 
@@ -34,6 +37,39 @@ class WorkflowTests(unittest.TestCase):
     def tearDown(self):
         cli.RUNS, cli.WORK, cli.DATA, cli.ROOT, cli.ENV_FILE = self.old_runs, self.old_work, self.old_data, self.old_root, self.old_env
         self.temp.cleanup()
+
+    def test_windows_kernel_lock_waits_through_contention(self):
+        import types
+        calls = {'acquire': 0, 'release': 0}
+        def locking(_fd, mode, _length):
+            if mode == 1:
+                calls['acquire'] += 1
+                if calls['acquire'] <= 3:
+                    raise OSError(errno.EACCES, 'byte is locked')
+            else:
+                calls['release'] += 1
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)
+        with patch.dict(sys.modules, {'msvcrt': fake_msvcrt}), patch('kaggle_agent.cli.time.sleep'):
+            with cli.kernel_lock('test-target'):
+                self.assertEqual(calls['acquire'], 4)
+        self.assertEqual(calls['release'], 1)
+
+    def test_crlf_runtime_projection_is_idempotent_and_keeps_settings_digest(self):
+        path = Path(self.temp.name) / 'crlf-experiment.toml'
+        original = ('[experiment]\r\nname="crlf-runtime-test"\r\nnotebook="input.ipynb"\r\n'
+                    'compute="cpu"\r\nruntime_limit_seconds=600\r\nexpected_outputs=["result.json"]\r\n').encode()
+        path.write_bytes(original)
+        before = cli.digest_experiment_settings(path)
+        cli.write_experiment_runtime(path, [])
+        first = path.read_bytes()
+        self.assertEqual(first.count(b'[runtime]'), 1)
+        cli.write_experiment_runtime(path, [])
+        second = path.read_bytes()
+        parsed = tomllib.loads(second.decode())
+        self.assertEqual(cli.digest_experiment_settings(path), before)
+        self.assertEqual(second.count(b'[runtime]'), 1)
+        self.assertEqual(parsed['experiment']['name'], 'crlf-runtime-test')
+        self.assertIn('runtime', parsed)
 
     def prepare(self):
         return cli.prepare(argparse.Namespace(

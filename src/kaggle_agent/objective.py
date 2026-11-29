@@ -204,6 +204,13 @@ def register(r, path):
         history = inventory_history(runs, entry)
         legacy = [x for x in history if not x.get('objective_binding')]
         require(isinstance(entry['legacy_attempts'], list) and set(entry['legacy_attempts']) == {x['run_id'] for x in legacy}, 'Explicitly list every legacy attempt; preserve historical accounting')
+        # A first V5 registration has no prior revision against which to check
+        # notebook drift.  Still bind the proposed current notebook to the
+        # latest historical execution, or require the same audited repair
+        # record used for later V5 revisions.  Otherwise migration could
+        # silently adopt an unexplained notebook change as the original run.
+        if history and history[-1].get('notebook_sha256') != entry['notebook']:
+            require(repair_ok(entry, history[-1]), 'Latest historical attempt notebook differs; reconcile it with an audited repair before migration')
         for run in history:
             require(run.get('experiment_id') == entry['id'], 'Conflicting historical identity')
             require(not run.get('objective_binding') or run['objective_binding']['objective_id'] == new['id'], 'Attempt belongs to another objective')
@@ -412,6 +419,20 @@ def plan(r, record):
         if not active and latest:
             if len(history) >= e['max_attempts']:
                 action('REPORT_BLOCKER','Cumulative attempt limit exhausted'); continue
+            queue = latest.get('queue') or {}
+            queue_recovery = queue.get('cancellation_status') == 'acknowledged' and not any(
+                item.get('operation') == 'status' and item.get('status') == 'KernelWorkerStatus.RUNNING'
+                and verified(latest, item) for item in latest.get('observations', []))
+            if queue_recovery:
+                retries = max((int((item.get('queue') or {}).get('retry_count', 0)) for item in history), default=0)
+                retry_limit = int(queue.get('retry_limit', latest.get('queue_retry_limit', 3)))
+                if retries >= retry_limit:
+                    action('REPORT_BLOCKER','Queue retry limit exhausted; preserve the attempt and inspect evidence'); continue
+                # Queue recovery is an infrastructure retry. It does not imply a
+                # notebook or scientific repair; Runner still enforces its own
+                # persisted queue retry limit during preparation.
+                action('PREPARE_EXPERIMENT','Prepare bounded retry after confirmed queue termination')
+                continue
             if latest.get('state') == 'rejected_commit_limit':
                 try:
                     waited = (datetime.now(timezone.utc)-utc(latest['submission']['rejection_observed_at'])).total_seconds()

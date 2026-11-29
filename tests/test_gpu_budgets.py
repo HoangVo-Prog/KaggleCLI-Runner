@@ -1,6 +1,8 @@
 import argparse
+import errno
 import json
 import math
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -34,6 +36,22 @@ class GpuBudgetTests(unittest.TestCase):
     def tearDown(self):
         cli.ROOT, cli.DATA, cli.RUNS, cli.WORK = self.old
         self.temp.cleanup()
+
+    def test_gpu_reservation_lock_waits_through_contention(self):
+        import types
+        calls = {'acquire': 0, 'release': 0}
+        def locking(_fd, mode, _length):
+            if mode == 1:
+                calls['acquire'] += 1
+                if calls['acquire'] <= 3:
+                    raise OSError(errno.EACCES, 'byte is locked')
+            else:
+                calls['release'] += 1
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)
+        with patch.dict(sys.modules, {'msvcrt': fake_msvcrt}), patch('kaggle_agent.account_state.time.sleep'):
+            with account_state.gpu_budget_lock(self.root / 'gpu.lock'):
+                self.assertEqual(calls['acquire'], 4)
+        self.assertEqual(calls['release'], 1)
 
     def policy_run(self, run_id="gpu-one", experiment_id="exp-one", task_id="task-one",
                    experiment_cap=1.0, maximum=0.5):
