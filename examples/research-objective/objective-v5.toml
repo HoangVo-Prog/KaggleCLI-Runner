@@ -1,0 +1,31 @@
+# Illustrative pending contract. Fill source hash and actual paths; no execution authorization.
+[objective]
+schema_version=5
+id="example-objective"
+revision=1
+request="Run the required conditions"
+description="Example only"
+created_at="2026-11-29T00:00:00Z"
+[source]
+origin="local notebook"
+revision="immutable-copy"
+snapshot="source/original.ipynb"
+sha256="REPLACE_WITH_ACTUAL_SHA256"
+[protocol]
+invariants=["Preserve original protocol"]
+allowed_technical_changes=["Dependency compatibility repairs"]
+[validation]
+criteria=["Inspect required output and scientific protocol"]
+[authorization]
+status="pending"
+revision=1
+scientific_changes=false
+# For approved: supply approval_reference and approved_at, and real authorized settings.
+[[experiments]]
+condition="Condition A"
+config="experiments/a.toml"
+max_attempts=2
+observation_retry_limit=2
+requested={compute="cpu"}
+estimated={runtime_seconds=600}
+authorized={compute="cpu", internet=false, visibility="private", runtime_limit_seconds=900, queue_timeout_seconds=900, queue_retry_limit=3, datasets=[], models=[]}

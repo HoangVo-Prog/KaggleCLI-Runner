@@ -1,5 +1,7 @@
 # Maintainer checklist — before declaring agent readiness
 
+**V5 candidate:** for registered objectives, use [objective orchestration](objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
+
 This is a development checklist, not mandatory reading for routine notebook execution. The workflow design deliberately uses the current CLI; it adds no new orchestration engine, remote capability, or state backend. Apply minimal code changes only for demonstrated gaps. Do not report readiness based on documentation alone.
 
 ## Implementation verification

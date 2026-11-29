@@ -1,5 +1,7 @@
 # Runner CLI and state reference
 
+**V5 candidate:** for registered objectives, use [objective orchestration](objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
+
 Commands and fields below describe the implementation at the reviewed baseline, not proposed new APIs. Run from the repository root; the current implementation resolves `.env` and `.kaggle-agent/` relative to the current directory. Use native Windows PowerShell:
 
 ```powershell

@@ -667,6 +667,13 @@ def _prepare_experiment_locked(args: argparse.Namespace, locked_kernel: str) -> 
         }
     if digest_experiment_settings(config_path) != original_settings_hash:
         raise ValueError("Experiment settings changed while the attempt was being prepared")
+    objective_binding = getattr(args, "objective_binding", None)
+    if objective_binding is not None:
+        if (run["experiment_id"] != objective_binding["experiment_id"]
+                or run["experiment_config_sha256"] != objective_binding["settings"]
+                or run["notebook_sha256"] != objective_binding["notebook"]):
+            raise ValueError("Objective preparation inputs changed")
+        run["objective_binding"] = objective_binding
     save(run)
     return run
 
@@ -1197,6 +1204,17 @@ def _prepare_direct_locked(args: argparse.Namespace) -> dict[str, Any]:
 def submit(args: argparse.Namespace) -> dict[str, Any]:
     run = load(args.run_id)
     with kernel_lock(run["kernel"]):
+        run = load(args.run_id)
+        if run.get("objective_binding"):
+            from .objective import binding, current, budget
+            registered = current(sys.modules[__name__], run["objective_binding"]["objective_id"])
+            entry = next((e for e in registered["entries"] if e["id"] == run.get("experiment_id")), None)
+            if (entry is None or registered["document"]["authorization"]["status"] != "approved"
+                    or run["objective_binding"] != binding(registered, entry)
+                    or getattr(args, "objective_binding", None) != run["objective_binding"]):
+                raise ValueError("Managed submission requires a current objective action")
+            if not budget(sys.modules[__name__], registered, entry, run).get("allowed"):
+                raise ValueError("Objective budget or quota denied submission")
         assert_kernel_available(run["kernel"], exclude_run_id=run["run_id"],
                                 experiment_id=run.get("experiment_id"))
         if run.get("state") == "prepared":
@@ -1328,6 +1346,9 @@ def observe(args: argparse.Namespace, operation: str) -> dict[str, Any]:
         command.insert(2, "--follow")
     if operation == "output":
         output_dir = DATA / "outputs" / run["run_id"]
+        if run.get("objective_binding"):
+            # A failed download cannot accidentally re-verify a prior attempt's bytes.
+            output_dir = output_dir / str(uuid.uuid4())
         output_dir.mkdir(parents=True, exist_ok=True)
         command.extend(["--path", str(output_dir)])
         run["outputs"] = str(output_dir)
@@ -1336,6 +1357,10 @@ def observe(args: argparse.Namespace, operation: str) -> dict[str, Any]:
         save(run)
     result = run_cli(command, args.timeout)
     observation: dict[str, Any] = {"at": now(), "operation": operation, "result": result}
+    if run.get("objective_binding"):
+        observation["remote_identity"] = {"kernel": run["kernel"], "version": run["version"]}
+        if operation == "output":
+            observation["output_path"] = run["outputs"]
     if operation == "output" and result["exit_code"] == 0 and not result["timed_out"]:
         output_dir = Path(run["outputs"])
         observation["files"] = [
@@ -1746,6 +1771,8 @@ def parser() -> argparse.ArgumentParser:
 
     p = commands.add_parser("runs", help="List locally recorded runs")
     p.set_defaults(func=lambda a: list_runs())
+    from .objective import add_parser as add_objective_parser
+    add_objective_parser(commands, sys.modules[__name__])
     return root
 
 
@@ -1763,7 +1790,18 @@ def list_runs() -> None:
 def main() -> None:
     try:
         args = parser().parse_args()
-        result = args.func(args)
+        if args.command == "objective":
+            result = args.func(args)
+        else:
+            from .objective import LOCK, guard_legacy
+            # Serialize CLI writers with registration/steps. Existing target and
+            # budget locks are acquired inside this outer lock, never in reverse.
+            if os.name == "nt" or (DATA / "objectives").exists():
+                with kernel_lock(LOCK):
+                    guard_legacy(sys.modules[__name__], args)
+                    result = args.func(args)
+            else:
+                result = args.func(args)
         if isinstance(result, int):
             raise SystemExit(result)
     except subprocess.SubprocessError as exc:

@@ -1,5 +1,7 @@
 # KaggleCLI-Runner
 
+**V5 candidate:** for registered objectives, use [objective orchestration](docs/objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
+
 Windows-first execution toolkit for Codex CLI. Give Codex a notebook and research objective; Codex plans the experiments, generates configurations, uses the Runner to execute on Kaggle, and diagnoses and recovers technical failures until the two completion milestones are met or a genuine blocker remains. No separate scheduler or agent framework.
 
 ## Quick start

@@ -1,5 +1,7 @@
 # Research execution workflow
 
+**V5 candidate:** for registered objectives, use [objective orchestration](objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
+
 This is the operational playbook for Codex. It uses the current Runner CLI; it is not a second orchestration engine or a list of new commands to implement. Consult [AGENTS.md](../AGENTS.md) for binding completion and authorization rules, [CLI reference](cli-reference.md) for syntax, and [Kaggle behavior](kaggle-behavior.md) for platform limitations.
 
 ## 1. Start or resume the objective
