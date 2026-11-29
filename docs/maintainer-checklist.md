@@ -14,15 +14,12 @@ Review these concrete gaps against the current source and add focused regression
 4. **Budget and identity.** Experiment identity is currently based on absolute config path. Test cumulative budget/retry preservation for corrected attempts and no accidental reauthorization from relocation, stale prepared copies or duplicate concurrent submissions. Keep conservative device-hour accounting separate from observed quota-hours. Validate recovery envelope and do not manufacture an authorization.
 5. **Queue recovery.** Verify detection, durable deadline, exact-target checks, terminal settlement and no replacement before resolution. Autonomous remote cancellation remains unavailable without verified session identity; do not expand browser automation or claim live support. A naturally started queued run is not a cancellation success.
 
-## Repository hygiene (local migration, not a blind delete)
+## Repository hygiene
 
-The reviewed public Git tree contains historical probe notebooks and experiment TOMLs with generated runtime blocks, run IDs and absolute Windows paths, while detailed records are ignored. These are not clean starter inputs. The workflow patch intentionally leaves existing files/paths untouched so active or historical evidence and path-based identities are not broken.
-
-- Inspect `git ls-files` and the actual ignored state. Keep `.env`, account state, all unresolved run records, original research inputs and outputs needed for recovery. Back up the objective/attempt data before any move.
-- New work goes in `.kaggle-agent/objectives/`. Only settings-only reusable examples belong in Git. Do not copy a historical `[runtime]` section. Ignore patterns do not untrack files already committed.
-- After confirming the legacy files are only generated probes and no active recovery depends on their tracked status, remove those specific paths from the Git index (`git rm --cached -- <exact-path>`), retaining local bytes and stable experiment paths. Review dependencies from old tests/docs before removing tracked notebooks; preserve the small fixtures and any representative reusable smoke examples. Do not run a blanket `git clean`, delete `.kaggle-agent/`, move an active config, or rewrite public Git history. If older commits contained secrets, handle credential rotation/history separately; this patch does not audit or erase history.
-- If completed artifacts are removed with approval, preserve sanitized manifests and update their availability accurately. Do not represent archived bytes as currently retrievable. Keep documentation of empirical limits, not redundant probe outputs or stale quota snapshots in the normal workflow.
-- Run the full offline suite in the canonical Windows environment, inspect `git diff --check` and `git status`, and report what changed versus what was retained. Do not start live capacity or publication tests solely for cleanup.
+- Keep reusable contract guidance in `docs/objective-v5.md`; create objective-specific manifests, configs, notebooks and outputs under `.kaggle-agent/objectives/` and its associated ignored state directories.
+- Keep test inputs in `tests/fixtures/` or generate them in isolated temporary directories. Tests must not depend on operational state or user-specific paths.
+- Preserve `.env`, account state, unresolved run records, active objective manifests and evidence needed for recovery. Do not run a blanket `git clean`, delete `.kaggle-agent/`, move an active config or rewrite public Git history.
+- Run the full offline suite in the canonical Windows environment, inspect `git diff --check` and `git status`, and report what changed. Do not start live capacity or publication tests solely for cleanup.
 
 ## Clean-room acceptance test
 

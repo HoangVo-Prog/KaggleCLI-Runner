@@ -43,10 +43,9 @@ The operator-confirmed planning capacity is five CPU plus two T4x2 sessions, sub
 | [docs/workflow.md](docs/workflow.md) | End-to-end operational playbook, including a two-dataset notebook walkthrough |
 | [docs/cli-reference.md](docs/cli-reference.md) | Actual commands, config fields, state ownership and GPU budgeting |
 | [docs/kaggle-behavior.md](docs/kaggle-behavior.md) | Verified capacity, provisioning, cancellation and API limitations |
-| [examples/research-objective/](examples/research-objective/) | Settings-only example objective and configurations; not authorization to submit |
 | [docs/maintainer-checklist.md](docs/maintainer-checklist.md) | Outstanding implementation and clean-room acceptance checks; development only |
 
-New objectives and generated configurations live under `.kaggle-agent/objectives/` (ignored). Existing `experiments/` and probe notebooks are historical material, not current work or clean templates. Do not move their paths while associated run records or budget history depend on them. See the maintainer checklist before cleanup.
+New objectives and generated configurations live under `.kaggle-agent/objectives/` (ignored). The V5 contract documentation provides a generic manifest example; create objective-specific source snapshots, notebooks and configs under the ignored objective directory.
 
 ## Offline tests
 

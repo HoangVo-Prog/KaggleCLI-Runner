@@ -5,10 +5,6 @@
 kaggle.json
 /.kaggle-agent/
 # New objectives, experiment variants, runtime TOMLs and downloads belong here.
-# Historical probe bytes remain local; only clean reusable examples stay tracked.
-/experiments/
-/examples/gpu_capacity_600s_*.ipynb
-/examples/mixed-capacity/
 /outputs/
 /logs/
 
