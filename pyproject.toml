@@ -11,6 +11,7 @@ dependencies = ["python-dotenv>=1.0"]
 
 [project.scripts]
 kaggle-notebook = "kaggle_agent.cli:main"
+kaggle-agent = "kaggle_agent.harness.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
