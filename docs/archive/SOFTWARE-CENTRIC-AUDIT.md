@@ -26,7 +26,7 @@ The principal remaining risks are incomplete provider backoff, error handling on
 | Inventory | Complete non-truncated recursive remote tree; 57 tracked blobs (see H) |
 | Actual local root, branch, SHA, status, untracked changes | Unknown; not a local checkout |
 | Audit environment | `/opt/pyvenv/bin/python`, Python 3.13.5, Linux x86-64 |
-| Intended environment | Native Windows PowerShell, `D:\Miniconda\envs\python_311\python.exe`; unavailable here |
+| Intended environment | Native Windows PowerShell, `<python311>\python.exe`; unavailable here |
 | Installed audit-environment dependencies | `requests 2.32.5`, `python-dotenv 1.2.2`, `setuptools 82.0.1`; `kaggle` and `kagglesdk` absent |
 | Declared requirements | Python >=3.11; `python-dotenv>=1.0`, `kaggle==2.2.5`, `kagglesdk==0.1.38`; build `setuptools>=68` |
 | Package metadata | `kaggle-notebook-agent`, version 0.1.0 |
@@ -275,7 +275,7 @@ No unittest command was executed, so no test outcomes or duration are fabricated
 Proposed commands for the operator/Codex on the actual Windows checkout (not executed here; do not install dependencies or run without the isolation prerequisite):
 
 ```powershell
-$py = 'D:\Miniconda\envs\python_311\python.exe'
+$py = '<python311>\python.exe'
 git rev-parse --show-toplevel
 git branch --show-current
 git rev-parse HEAD

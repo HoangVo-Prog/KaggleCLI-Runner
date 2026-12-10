@@ -1,6 +1,6 @@
 # Standalone Runner Release Report — `kaggle-cli-runner` 1.0.0
 
-Date: 2026-12-10 (UTC). Account: `hoanggvo`, Runner account ID `383776e4-5517-4499-9121-02e578dccd43`. Every value below comes from a command or artifact actually produced in this assignment; sanitized evidence is retained outside the repository in `D:\Programming\Python\kgr-validation\evidence\` (`p4_*`, `stress\`, `reuse\`, `quota\`, `final\`).
+Date: 2026-12-10 (UTC). Account: `<kaggle-user>`, Runner account ID `<account-id>`. Every value below comes from a command or artifact actually produced in this assignment; sanitized evidence is retained outside the repository in `<validation-workspace>\evidence\` (`p4_*`, `stress\`, `reuse\`, `quota\`, `final\`).
 
 ## A. Executive summary
 
@@ -16,11 +16,11 @@ Remaining gates: one stress GPU and one stress CPU were not dispatched because K
 
 | Item | Value |
 |---|---|
-| Interpreter | `D:\Miniconda\envs\python_311\python.exe`, Python 3.11.14 (Anaconda, MSC v.1929 64-bit) |
+| Interpreter | `<python311>\python.exe`, Python 3.11.14 (Anaconda, MSC v.1929 64-bit) |
 | Runtime dependencies | `kagglesdk 0.1.38`, `requests 2.32.5` (unrelated, retained: `kaggle 2.2.5`, `kagglehub 1.0.1`) |
-| Removed | `kaggle-runner` (unrelated older project at `D:\Programming\Python\kaggle-runner` that owned `kgr.exe` and `kaggle_runner`; removed after operator selection `uninstall_other`); stale `src/kaggle_notebook_agent.egg-info` which made `kaggle-notebook-agent` appear installed |
-| Installed | `kaggle-cli-runner 1.0.0`, editable at `D:\Programming\Python\KaggleCLI-Runner` (`pip install --no-deps --no-build-isolation -e .`) |
-| Entry points | `Get-Command kgr -All` → only `D:\Miniconda\envs\python_311\Scripts\kgr.exe`; `python -m kaggle_runner --help` and `kgr --help` list the same 12 commands; no `kaggle-agent.exe`/`kaggle-notebook.exe`; `kaggle_agent` not importable; official `kaggle.exe` retained |
+| Removed | `kaggle-runner` (unrelated older project at `<other-project>` that owned `kgr.exe` and `kaggle_runner`; removed after operator selection `uninstall_other`); stale `src/kaggle_notebook_agent.egg-info` which made `kaggle-notebook-agent` appear installed |
+| Installed | `kaggle-cli-runner 1.0.0`, editable at `<repo>` (`pip install --no-deps --no-build-isolation -e .`) |
+| Entry points | `Get-Command kgr -All` → only `<python311>\Scripts\kgr.exe`; `python -m kaggle_runner --help` and `kgr --help` list the same 12 commands; no `kaggle-agent.exe`/`kaggle-notebook.exe`; `kaggle_agent` not importable; official `kaggle.exe` retained |
 | `pip check` | `No broken requirements found.` |
 
 ## C. Final offline acceptance
@@ -40,8 +40,8 @@ Both runs requested `--timeout-seconds 300`, public visibility and internet.
 | | CPU smoke | GPU smoke |
 |---|---|---|
 | Run ID | `13c74053-4ddd-4b8c-bc2d-61665b47d95a` | `cc729e36-be77-45f7-a3ca-99640fe6fd34` |
-| Reference / version | `hoanggvo/run-13c740534ddd4b8cbc2d61665b47d95a` v1 | `hoanggvo/run-cc729e36be7745f7a3ca99640fe6fd34` v1 |
-| URL | https://www.kaggle.com/code/hoanggvo/run-13c740534ddd4b8cbc2d61665b47d95a | https://www.kaggle.com/code/hoanggvo/run-cc729e36be7745f7a3ca99640fe6fd34 |
+| Reference / version | `<kaggle-user>/run-13c740534ddd4b8cbc2d61665b47d95a` v1 | `<kaggle-user>/run-cc729e36be7745f7a3ca99640fe6fd34` v1 |
+| URL | https://www.kaggle.com/code/<kaggle-user>/run-13c740534ddd4b8cbc2d61665b47d95a | https://www.kaggle.com/code/<kaggle-user>/run-cc729e36be7745f7a3ca99640fe6fd34 |
 | Dispatched | 08:13:39.800Z | 08:13:43.419Z |
 | Submit outcome | `UNCERTAIN_RECEIPT` (exit 6) — defect 1 below | same |
 | Attribution | `recover` via `GetKernel` v1 exact match, 08:28:05Z | 08:28:09Z |

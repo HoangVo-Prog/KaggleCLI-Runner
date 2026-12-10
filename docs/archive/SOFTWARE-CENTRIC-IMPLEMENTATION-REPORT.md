@@ -1,6 +1,6 @@
 # KaggleCLI-Runner — Software-Centric Implementation Report (Final)
 
-Date: 2026-12-10. Environment: native Windows, `D:\Miniconda\envs\python_311\python.exe` (Python 3.11). No real Kaggle calls were made, no quota was consumed, no remote resources were changed, the Python environment was not modified, and nothing was committed or pushed. All results below come from runs on the final working tree.
+Date: 2026-12-10. Environment: native Windows, `<python311>\python.exe` (Python 3.11). No real Kaggle calls were made, no quota was consumed, no remote resources were changed, the Python environment was not modified, and nothing was committed or pushed. All results below come from runs on the final working tree.
 
 ## 0. Reconciled starting state
 
@@ -140,7 +140,7 @@ As an architectural expectation, not something measured here: sharding by `accou
 Command (repository root):
 
 ```
-& 'D:\Miniconda\envs\python_311\python.exe' tools\offline_tests.py
+& '<python311>\python.exe' tools\offline_tests.py
 ```
 
 `tools/offline_tests.py` copies `src/kaggle_runner`, `tests` and the fixtures into a disposable temporary repository with a private HOME, LOCALAPPDATA and TEMP. It installs `offline_guard.py` as `sitecustomize`, which denies sockets and allows only guarded Python child processes. It also installs a standalone import blocker that makes any `kaggle_agent` import fail. Before running tests it probes that socket creation is denied in both the parent and a child.
