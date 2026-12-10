@@ -8,7 +8,9 @@ The standalone `kgr` Runner is installed, passes the full offline suite (72 test
 
 Live validation exposed four provider wire-contract defects (path-form `ref`, omitted empty repeated fields, CPU `machineShape: "None"`, model framework case) and one SDK defect (corrupted quota durations). All were fixed with offline regressions. The GPU quota lifecycle was incomplete (pass-through read only) and is now implemented (Section N).
 
-Remaining gates: one stress GPU and one stress CPU were not dispatched because Kaggle returned HTTP 429 to one SaveKernel and the Runner correctly held all sends for the persisted backoff. Consequently, seven-way remote execution was **not** observed (five-way verified), and the live overflow probe was not possible. **Overall: CONDITIONAL GO.** The release commit is published; the `1.0.0` tag awaits operator approval as required by the assignment.
+Remaining gates: one stress GPU and one stress CPU were not dispatched because Kaggle returned HTTP 429 to one SaveKernel and the Runner correctly held all sends for the persisted backoff. Consequently, seven-way remote execution was **not** observed (five-way verified), and the live overflow probe was not possible.
+
+**Superseded by Section O (final release verification):** three quota-recovery defects found offline were fixed in follow-up commit `f9de3bf`. The final release candidate is `f9de3bf`, and the recommendation for `1.0.0` is **GO**. The tag has not been created.
 
 ## B. Environment and installation
 
@@ -72,7 +74,7 @@ Queue observations: none attributable. No status read occurred between acceptanc
 
 Restart persistence (new process, 08:31:56Z, cached `slots`, `list`, `report`): same account ID; the same eight run IDs; holds CPU 4/5 occupied, GPU 1/2 occupied; no new submission or remote call.
 
-Slot reuse (after terminal release to 0/0): two concurrent processes at 08:55:02Z; `reuse_cpu.py` → `60e78fb3-0255-4a4d-bd22-d630baa67d8c` (SaveKernel 08:55:02.844–04.331), `reuse_gpu.ipynb` → `87fd48d2-fc9d-4c87-8e51-9edfabb1b7a2` (SaveKernel 08:55:02.829–05.241), both new slugs, v1, `COMPLETE`. Executions 08:55:11.548–08:55:42.148 (CPU) and 08:55:19.354–08:56:06.825 (GPU, 2 × Tesla T4). Artifacts `592c260c…`, `c93cdd49…`. Deviation: these two submissions omitted `--key` and used the workloads' default timeout rather than an explicit `--timeout-seconds 300`; neither affects dispatch uniqueness, which the run IDs establish.
+Slot reuse (after terminal release to 0/0): two concurrent processes at 08:55:02Z; `reuse_cpu.py` → `60e78fb3-0255-4a4d-bd22-d630baa67d8c` (SaveKernel 08:55:02.844–04.331), `reuse_gpu.ipynb` → `87fd48d2-fc9d-4c87-8e51-9edfabb1b7a2` (SaveKernel 08:55:02.829–05.241), both new slugs, v1, `COMPLETE`. Executions 08:55:11.548–08:55:42.148 (CPU) and 08:55:19.354–08:56:06.825 (GPU, 2 × Tesla T4). Artifacts `592c260c…`, `c93cdd49…`. Deviation: these two submissions omitted `--key` and `--timeout-seconds 300`. No timeout was sent, so Kaggle's default session limit applied (see Section O.3; the earlier wording "workloads' default timeout" was inaccurate).
 
 ## F. Resource accounting (local ledger snapshots)
 
@@ -118,7 +120,8 @@ Timestamps are each kernel's own UTC clock; Kaggle hosts were not cross-synchron
 |---|---|---|
 | Outbound SaveKernel attempts (authorized) | 6 (7) — smoke 1, stress 4, reuse 1 | 4 (4) — smoke 1, stress 2, reuse 1 |
 | Accepted | 6 | 3 |
-| Requested timeout bound | ≤ 6 × 300 s | ≤ 3 × 300 s accepted |
+| Requested timeout bound | 5 × 300 s + 1 unbounded by request (reuse) | 2 × 300 s + 1 unbounded by request (reuse) |
+| Actual in-kernel execution | all ≤ 101 s | all ≤ 108 s |
 
 GPU quota `timeUsed` (account-wide, not attributable per run): ≈98 824.27 s before smoke and ≈98 891.42 s after smoke (pre-fix values reconstructed from the SDK-corrupted strings `12424.269.0s`/`12491.419.0s` modulo 86 400 s); 99 017.006 s after stress (raw wire, 08:33:32Z); 99 083.97 s after reuse (09:00:56Z). Total allowed 108 000 s; remaining 8 916.03 s; provider refresh `2026-12-12T00:00:00Z`. No queued, uncertain or unresolved workload remains.
 
@@ -175,7 +178,7 @@ tools/  offline_guard.py  offline_tests.py  verify_wheel.py
 | Recovery reliability | GO | both smoke runs recovered from uncertain receipts without resubmission |
 | Multi-account architectural extensibility | GO (architectural) | account-scoped holds, backoff and quota; synthetic multi-account tests; CLI exposes one account by design |
 | GPU quota management | GO (offline), live read-only verified | Section N |
-| **Stable release readiness** | **CONDITIONAL GO** | incomplete live stress acceptance (5/7) and unobserved 7-way execution; tag `1.0.0` withheld pending operator approval |
+| **Stable release readiness** | ~~CONDITIONAL GO~~ → **GO** (Section O) | 7-way execution is provider-throttled, not a software defect; quota recovery defects fixed in `f9de3bf` |
 
 ## N. GPU Quota Management
 
@@ -223,7 +226,7 @@ Minimal, inside existing modules, no schema migration — observations are accou
 - `GPU_QUOTA_OBSERVED` — JSON of the five provider values; `GPU_QUOTA_READ_FAILED` — error code; `GPU_QUOTA_EXHAUSTED` — run-attributed SaveKernel quota refusal (`store.py` `settle()`).
 - Snapshot (`store.py` `_gpu_quota`): `scope`, `account_id`, `category: gpu`, `source` (`GetAcceleratorQuotaStatistics` | `SaveKernel` | null), `availability` (`available` | `exhausted` | `unknown`), `total/used/reserved/minimum/remaining_seconds`, `refresh_at`, `observed_at`, `age_seconds`, `fresh_for_seconds` (300), `freshness` (`never_observed` | `fresh` | `stale`), `refresh_due`, `recheck_due`, `last_read_error`, `exhausted_by`. The newest provider evidence wins: a later quota observation supersedes an earlier SaveKernel refusal and vice versa.
 - Gate: GPU `submit` checks the cached snapshot **before** creating an adapter (no token introspection, no network) and again inside the `reserve()` transaction. Exhausted → `GPU_QUOTA_EXHAUSTED`, exit 4, no ledger row, no send. CPU never consults quota.
-- Refresh policy (`operations.py`): no quota call on ordinary submissions. Once `refresh_at` has passed and availability is still exhausted, the next GPU submit performs **one** targeted recheck per refresh boundary (`recheck_due` requires the last quota check to predate `refresh_at`). Only a provider observation with remaining time reopens GPU submission; local time never replenishes quota. A failed read is recorded and leaves availability unchanged. Stale and unknown observations are reported but do not block (SaveKernel stays authoritative). No automatic submission, scheduling or retry exists.
+- Refresh policy (`operations.py`; **revised in `f9de3bf`, see O.2**): no quota call on ordinary submissions. Once `refresh_at` has passed and availability is still exhausted, the next GPU submit performs **one** targeted recheck per refresh boundary (`recheck_due` requires the last quota check to predate `refresh_at`). Only a provider observation with remaining time reopens GPU submission; local time never replenishes quota. A failed read is recorded and leaves availability unchanged. Stale and unknown observations are reported but do not block (SaveKernel stays authoritative). No automatic submission, scheduling or retry exists.
 - Concurrency: `Engine.quota()` takes a per-account file lock (`store.quota_lock`, up to 45 s) and compares the event sequence seen before waiting; waiters reuse the recorded result (`queried: false`) instead of issuing another call. An active provider backoff blocks the read without recording a failure.
 - Distinctions: execution refresh (`kgr refresh`) never queries quota; quota refresh (`kgr slots --quota`) never changes runs; provider backoff expiry is time-based and account-wide (`provider_throttle`); hold release requires exact terminal evidence. A SaveKernel quota refusal records no backoff and does not gate slots.
 
@@ -274,3 +277,133 @@ All `availability: available`. Exhaustion, the refresh boundary and replenishmen
 - `isPayToScaleEnabled` is not interpreted; an account with pay-to-scale may run beyond `totalTimeAllowed`, and the Runner would then only gate on SaveKernel refusals or zero remaining.
 - `quotaRefreshTime` semantics after the boundary (whether Kaggle updates immediately) are unobserved.
 - The 300 s freshness window is a reporting convention, not a provider guarantee.
+
+## O. Final release verification (no additional CPU/GPU consumption)
+
+Scope: the published candidate `c42b2c6`. This verification made no submissions, no provider quota reads and no other remote calls. Evidence comes from the pinned SDK source, retained sanitized evidence, the production ledger (read-only) and offline tests. Before changes, the working tree was clean and `HEAD` = `origin/main` = `c42b2c6527c9d4590a800aeb7d0879318aa9aabb`.
+
+### O.1 Final GPU quota semantics
+
+Source: SDK `kagglesdk 0.1.38` `kernels_api_service.py` (`ApiGetAcceleratorQuotaStatisticsResponse`, `ApiAcceleratorQuota`) and the raw live reply in N.2.
+
+| Quantity | Wire field | SDK documentation | Runner field | Verified |
+|---|---|---|---|---|
+| Total allowed | `gpuQuota.totalTimeAllowed` (`"108000s"`) | "Quota the user is allowed in the current weekly window" | `total_seconds` = 108000.0 | live + offline |
+| Used | `gpuQuota.timeUsed` (`"99017.006s"`) | "Quota consumed in the current weekly window" | `used_seconds` | live + offline |
+| Reserved | `gpuQuota.timeReserved` (`"0s"`) | "Quota reserved by currently-running sessions" | `reserved_seconds` | live value 0 only |
+| Minimum guaranteed | `gpuQuota.minimumTimeAllowed` | "Minimum guaranteed weekly quota" | `minimum_seconds` | live |
+| Refresh timestamp | top-level `quotaRefreshTime` (`"2026-12-12T00:00:00Z"`) | "Time at which the weekly quota window resets" | `refresh_at` (UTC, µs) | live; offsets and nanoseconds offline |
+| Durations ≥ 24 h | proto3 duration strings | SDK `TimeDeltaSerializer` corrupts them (N.1) | parsed from raw strings by `kaggle.parse_quota` | 108000 s, 172800.5 s, 259200 s offline; 108000 s live |
+| Remaining | not provided | — | `remaining_seconds = max(0, total − used)`; null if either is absent | derived |
+
+**Reserved semantics: not established.** The only live observation is `timeReserved = 0s` with no session running. The SDK says only "reserved by currently-running sessions", and no observation shows whether that time is later counted in `timeUsed`, double-counted, or released. The Runner therefore:
+- exposes `reserved_seconds` separately in JSON and human output;
+- never subtracts it from, or adds it to, `remaining_seconds`;
+- never uses it to decide availability.
+
+New test `test_reserved_is_reported_separately_and_long_durations_exact` asserts this: with 90000 s reserved, remaining stays `total − used`.
+
+**Remaining is not a dispatch guarantee.** `remaining_seconds` is the provider's total minus the provider's used time. Kaggle publishes no remaining or dispatchable value. Running sessions, accounting delay and pay-to-scale (`isPayToScaleEnabled`, not interpreted) can make the usable amount differ. Availability `exhausted` comes only from `remaining ≤ 0` or from a SaveKernel quota refusal. A positive remaining value never overrides a SaveKernel refusal, and SaveKernel stays authoritative. `docs/cli-reference.md` now says this explicitly.
+
+### O.2 Quota refresh reliability: defects found and fixed (`f9de3bf`)
+
+Checking `c42b2c6` against the required edge cases found three defects. All are confirmed by new tests that **fail on `c42b2c6`** and pass on `f9de3bf`:
+
+| # | Defect on `c42b2c6` | Consequence | Fix |
+|---|---|---|---|
+| Q1 | `recheck_due` required that the last check of any kind predate `refresh_at`. A **failed** post-refresh recheck therefore counted as that boundary's only check. | One transient error after the refresh disabled automatic recovery until the next `refresh_at`. Recovery was still possible through an explicit `slots --quota`. | Only a **successful** read made after `refresh_at` ends automatic rechecks. After a failed read, the next recheck waits at least 300 s (`QUOTA_FRESH_SECONDS`), which keeps request frequency bounded. |
+| Q2 | Any successful read replaced the snapshot, even one reporting an **earlier** quota window (`quotaRefreshTime` earlier than recorded). | A stale or out-of-order provider reply could clear a newer confirmed exhaustion. | `record_quota` rejects it as `OUTDATED_QUOTA`, recorded as a failed read. Availability does not change. |
+| Q3 | Precedence between a quota read and a SaveKernel quota refusal was decided by record order. A read **requested before** a refusal but recorded after it cleared the refusal. | The account could reopen on evidence older than the refusal. | The observation stores its `requested_at`. A refusal at or after that time keeps priority, and a tie fails closed. Older rows fall back to their record time. No schema migration. |
+
+Also hardened: concurrent submit gates that reach the same recheck decision now pass the snapshot sequence they saw to `Engine.quota`. Callers that arrive while another caller holds the lock reuse its result instead of reading again.
+
+Edge-case results (`tests/test_runner_quota.py`, synthetic clock, mocked provider, no sockets):
+
+| Required case | Test(s) | Result |
+|---|---|---|
+| Refresh timestamp passes | `test_refresh_boundary_one_recheck_and_replenishment` (1 µs before: cached only; at boundary: `recheck_due`) | pass |
+| First recheck succeeds | `test_recheck_replenishes_automatically_only_from_provider` | pass |
+| First recheck fails (no permanent block) | `test_failed_refresh_retains_exhaustion` + **new** `test_failed_recheck_is_retried_later_and_recovery_proceeds`: failure at boundary → no read at +299.999999 s → recheck at +300 s → replenished, GPU submit sent | pass (new test fails on `c42b2c6`) |
+| Outdated provider observation | **new** `test_outdated_window_cannot_overwrite_newer_evidence`; **new** `test_read_requested_before_savekernel_refusal_cannot_clear_it` | pass (both fail on `c42b2c6`) |
+| Refresh timestamp absent | **new** `test_absent_refresh_time_never_auto_rechecks`: one year later, still exhausted with no automatic read; only an explicit read restores | pass |
+| Simultaneous rechecks | `test_concurrent_quota_queries_single_flight` (6 → 1 read); **new** `test_simultaneous_rechecks_share_one_provider_read` (6 gate callers → 1 recheck read) | pass |
+| Provider Retry-After active | **new** `test_retry_after_defers_recheck_without_recording_a_failure` (no read, no failure recorded, `recheck_due` kept; read after backoff expiry); `test_quota_rejection_vs_rate_limit` | pass |
+| Still exhausted after expected refresh | **new** `test_still_exhausted_after_refresh_waits_for_next_provider_boundary`: no reads within the new window; one read at the new `refresh_at` | pass |
+| Later valid observation confirms replenishment | the tests above plus `test_refresh_boundary_one_recheck_and_replenishment` | pass |
+
+Invariants checked by the suite:
+- No automatic submission or resubmission occurs; recheck only happens inside a user-invoked GPU `submit`.
+- CPU is unaffected.
+- Account isolation holds (`test_account_isolation`).
+- Local time alone never restores quota.
+
+### O.3 Submission contract on the reuse runs
+
+| Question | Finding | Evidence |
+|---|---|---|
+| Invocation | `submit <file> --compute cpu` / `--compute gpu`, then `--json`: no `--key`, no `--timeout-seconds` | `reuse\cpu.events.jsonl`, `reuse\gpu.events.jsonl` (`argv` recorded by `stress_child.py`) |
+| Origin | One-off PowerShell `Start-Process` command typed by the validator. `stress_driver.py` (the stress wave) always passes `--timeout-seconds 300 --key kgr1210-stress-*`. | driver source; transcript |
+| Effective timeout (ledger) | `timeout_seconds = null` for runs `60e78fb3` and `87fd48d2`; 300 for all eight other runs | production ledger, read-only |
+| Serialized timeout | Not sent. `Adapter.push` sets `session_timeout_seconds` only when not null. SDK `to_dict()` omits the unset field (offline check: no `sessionTimeoutSeconds` key; set → `{"sessionTimeoutSeconds": 300}`). Kaggle's default session limit applied. `GetKernel` cannot read the value back (D.5). | `kaggle.py` `push`; SDK |
+| Actual execution | CPU 30.6 s (08:55:11.548–08:55:42.148), GPU 47.5 s (08:55:19.354–08:56:06.825); both `COMPLETE`. Workloads were fixed-length (30 s / 45 s) with no unbounded loop. | in-kernel logs; N.6 quota delta 66.96 s between reads |
+| Caller key | `key = NULL`. No local replay protection for these two intents. Each process sent exactly one SaveKernel with no retry. `UNIQUE(account_id,key)` permits multiple NULLs, which is the documented contract (`--key` is optional). | ledger; events files |
+| Production Runner defect? | **No.** Omitting both options is valid CLI usage, and the Runner did exactly what the arguments requested. | — |
+| Budget | **Not violated by count:** SaveKernel CPU 6 of 7, GPU 4 of 4. The 300 s per-run bound was **not requested** for these two runs. Actual consumption (≈31 s, ≈48 s) stayed well inside it, so no extra quota was consumed. | Section I |
+| Classification | **VALIDATION PROCEDURE DEFECT** | — |
+
+Correction: the validation wrapper `kgr-validation\stress_child.py` now refuses any `submit` without both `--key` and `--timeout-seconds`. It exits 2 before importing the Runner. This was verified offline: the reuse argv is refused, logged as `refused_incomplete_submit_contract`, and nothing is sent. Section E's wording was corrected. The submissions were not repeated.
+
+### O.4 Final source and release audit
+
+| Item | Result |
+|---|---|
+| Candidate vs working tree | `c42b2c6` = `origin/main`, clean tree before changes. Follow-up commit `f9de3bf` (4 files: `store.py`, `operations.py`, `tests/test_runner_quota.py`, `docs/cli-reference.md`). No amend or rewrite. |
+| Offline suite, isolated (`tools\offline_tests.py`, network denied incl. children) | discovered **80**, passed 80, failures 0, errors 0, skips 0, wall 83.7 s, exit 0 |
+| Offline suite, in place (`-m unittest discover -s tests -p "test_*.py"`) | Ran 80, OK, 78.4 s, exit 0 |
+| 72 → 80 | +8 quota tests (O.2). All 72 originals pass; two assertions were tightened (a quota read tied in time with a refusal now fails closed). |
+| Wheel (`tools\verify_wheel.py`) | `kaggle_cli_runner-1.0.0-py3-none-any.whl`, 8 modules, `kagglesdk==0.1.38`, `requests<3,>=2.32.5`, help lists 12 commands, exit 0 |
+| Installed identity | `kaggle-cli-runner 1.0.0`, editable at the repository; `kaggle_runner` imports from `src`; one `kgr.exe`; `pip check` clean |
+| Public CLI contract | Unchanged: no new commands, options, exit codes or JSON fields. The internal `requested_at` stays in the event evidence and is not in `gpu_quota`. `OUTDATED_QUOTA` is a new `reason_code` value on a failed explicit quota read (exit 7, the existing provider-read class). |
+| Credential redaction | Unchanged. `Authorization` is session-only and `trust_env=False`; JSON evidence carries no tokens (offline tests). The validation wrapper logs no headers or bodies. |
+| Account-scoped persistent state | All quota events are keyed by `account_id`. The production ledger read with the new code gives: `available`, used 99083.97 s, reserved 0, remaining 8916.03 s, refresh `2026-12-12T00:00:00Z`, CPU/GPU held 0/0. Existing rows read correctly; no migration. |
+| Provider backoff | Account-wide, monotonic, blocks quota reads without recording a failure (new test) |
+| Independent CPU/GPU admission | Unchanged; quota gates GPU only (tests) |
+| Exact-version reconciliation, artifact integrity | Unchanged code paths; the suite passes |
+| Report accuracy | Corrected: E (reuse timeout wording), I (timeout bound), M (decision), N.3 (refresh policy). Section N.5 lists the original 12 tests; O.2 adds 8. |
+
+### O.5 Classification of every remaining limitation
+
+| # | Limitation | Class |
+|---|---|---|
+| 1 | Q1–Q3 quota-recovery defects in `c42b2c6` | SOFTWARE DEFECT — **fixed** in `f9de3bf` |
+| 2 | Reuse runs omitted `--key` and `--timeout-seconds 300` | VALIDATION PROCEDURE DEFECT — wrapper corrected; no budget overrun |
+| 3 | Seven-way remote execution not observed (5-way verified) because of HTTP 429 on one of six simultaneous SaveKernel calls | PROVIDER LIMITATION. Local 7-way admission and transport concurrency are correct (offline 7-process acceptance; live 6 overlapping sends, failed closed with no retry). |
+| 4 | Live overflow probe (`LOCAL_CAPACITY` with zero sends) not run live | VALIDATION PROCEDURE DEFECT (a consequence of #3 and the exhausted budget); covered offline |
+| 5 | `sessionTimeoutSeconds` not readable from `GetKernel` | PROVIDER LIMITATION |
+| 6 | Semantics of `timeReserved` (included in `timeUsed` or not) | UNVERIFIED PROVIDER BEHAVIOR — exposed separately, not subtracted |
+| 7 | No provider remaining or dispatchable quota field; `remaining_seconds` is derived | PROVIDER LIMITATION |
+| 8 | Weekly quota refresh, `quotaRefreshTime` update timing, and live exhaustion/replenishment | UNVERIFIED PROVIDER BEHAVIOR — offline only, **not claimed live** |
+| 9 | Exact SaveKernel quota-refusal message text | UNVERIFIED PROVIDER BEHAVIOR — matched by the existing `gpu … quota` pattern |
+| 10 | `isPayToScaleEnabled` not interpreted | INTENTIONALLY DEFERRED FEATURE |
+| 11 | Remote queueing not observed | UNVERIFIED PROVIDER BEHAVIOR |
+| 12 | Concurrent-burst throttling (429) | PROVIDER LIMITATION — the Runner fails closed and does not retry |
+| 13 | No remote cancellation | INTENTIONALLY DEFERRED FEATURE |
+| 14 | Single configured account in the CLI (multi-account is architectural only) | INTENTIONALLY DEFERRED FEATURE |
+| 15 | 300 s freshness window and 300 s retry spacing after a failed recheck are local conventions | INTENTIONALLY DEFERRED FEATURE (not provider-derived) |
+
+No open SOFTWARE DEFECT remains.
+
+### O.6 Release decision for `1.0.0`
+
+**GO.** The final software release candidate is `f9de3bfcc22e618845f9ce71e5e33f0291c68d5c` (`f9de3bf`). The documentation-only commit that adds this section sits directly on top of it and changes no source or tests. Tag that report commit, the head of `main`.
+
+Basis:
+- All 80 offline tests pass, isolated and in place.
+- The wheel and installed distribution are verified.
+- Live CPU and GPU end-to-end execution, exact-version recovery and artifact retrieval are verified (9 accepted runs).
+- Local mixed 5+2 admission is correct.
+- The only live shortfall (7-way execution) is provider throttling, which the Runner handled correctly.
+- The quota defects found in this verification are fixed and regression-tested.
+- Unverified provider behaviours (#6, #8, #9, #11) are documented and never relied on to admit work.
+
+This verification consumed no CPU or GPU execution. The stable tag has **not** been created.
