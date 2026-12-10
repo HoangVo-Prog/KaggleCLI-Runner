@@ -51,6 +51,8 @@ class Provider:
     def quota(self):
         self.quota_calls += 1
         time.sleep(self.delay)
+        if getattr(self, 'during_read', None):
+            self.during_read()
         reply = self.replies.pop(0)
         if isinstance(reply, RunnerError):
             raise reply
@@ -259,7 +261,8 @@ class QuotaTests(unittest.TestCase):
                          ('exhausted', 'SaveKernel', row['run_id'], False))
         self.assertGated()
         self.submit('cpu')  # quota is GPU-only
-        self.observe(LIVE)  # a fresh provider observation supersedes the rejection
+        self.clock.value = '2026-12-10T08:00:00.000001Z'  # a tie with the refusal fails closed
+        self.observe(LIVE)  # a later provider observation supersedes the rejection
         self.submit('gpu')
         self.store.record_rate_limit(self.aid, 60)
         for compute in ('cpu', 'gpu'):  # rate limiting is account-wide and leaves quota untouched
@@ -270,6 +273,123 @@ class QuotaTests(unittest.TestCase):
         with self.assertRaises(RunnerError) as e:
             self.engine.quota(self.account)  # no quota read during backoff, nothing recorded
         self.assertEqual((e.exception.code, self.store.gpu_quota(self.aid)['last_read_error']), ('RATE_LIMIT', None))
+
+    # Final release verification: quota semantics and recovery edge cases.
+
+    def test_reserved_is_reported_separately_and_long_durations_exact(self):
+        reply = {'quotaRefreshTime': '2026-12-12T00:00:00.123456789+07:00',
+                 'gpuQuota': {'timeUsed': '172800.5s', 'timeReserved': '90000s', 'totalTimeAllowed': '259200s',
+                              'minimumTimeAllowed': '108000s'}}
+        snap = self.observe(reply)
+        self.assertEqual((snap['total_seconds'], snap['used_seconds'], snap['reserved_seconds'], snap['minimum_seconds'],
+                          snap['refresh_at']), (259200.0, 172800.5, 90000.0, 108000.0, '2026-12-11T17:00:00.123456Z'))
+        # remaining is total - used only; reserved is exposed, never subtracted or added.
+        self.assertEqual((snap['remaining_seconds'], snap['availability']), (86399.5, 'available'))
+        self.provider.replies.append(body('108000s'))
+        snap = self.engine.quota(self.account)
+        self.provider.replies.append({'quotaRefreshTime': '2026-12-12T00:00:00Z', 'gpuQuota': {
+            'timeUsed': '108000s', 'timeReserved': '3600s', 'totalTimeAllowed': '108000s'}})
+        snap = self.engine.quota(self.account)
+        self.assertEqual((snap['availability'], snap['remaining_seconds'], snap['reserved_seconds']), ('exhausted', 0.0, 3600.0))
+
+    def test_failed_recheck_is_retried_later_and_recovery_proceeds(self):
+        self.observe(body('108000s'))
+        self.clock.value = REFRESH
+        self.provider.replies.append(RunnerError('REMOTE_SERVICE', 'down', 7))
+        self.assertGated()
+        self.clock.value = '2026-12-12T00:04:59.999999Z'
+        self.assertGated()  # bounded: no second read within QUOTA_FRESH_SECONDS of a failure
+        self.assertEqual(self.provider.quota_calls, 2)
+        self.clock.value = '2026-12-12T00:05:00.000000Z'
+        self.assertTrue(self.store.gpu_quota(self.aid)['recheck_due'])
+        self.provider.replies.append(body('0s', refresh='2026-12-19T00:00:00Z'))
+        self.submit('gpu')
+        q = self.store.gpu_quota(self.aid)
+        self.assertEqual((self.provider.quota_calls, self.provider.sends, q['availability'], q['last_read_error']),
+                         (3, ['gpu'], 'available', None))
+
+    def test_still_exhausted_after_refresh_waits_for_next_provider_boundary(self):
+        self.observe(body('108000s'))
+        self.clock.value = REFRESH
+        self.provider.replies.append(body('108000s', refresh='2026-12-19T00:00:00Z'))
+        self.assertGated()
+        self.clock.value = '2026-12-15T00:00:00.000000Z'
+        self.assertGated()
+        self.assertEqual(self.provider.quota_calls, 2)  # no polling inside the new window
+        self.clock.value = '2026-12-19T00:00:00.000000Z'
+        self.provider.replies.append(body('0s', refresh='2026-12-26T00:00:00Z'))
+        self.submit('gpu')
+        self.assertEqual((self.provider.quota_calls, self.provider.sends), (3, ['gpu']))
+
+    def test_absent_refresh_time_never_auto_rechecks(self):
+        self.observe(body('108000s', refresh=None))
+        self.clock.value = '2027-12-10T00:00:00.000000Z'
+        q = self.store.gpu_quota(self.aid)
+        self.assertEqual((q['availability'], q['refresh_at'], q['refresh_due'], q['recheck_due']),
+                         ('exhausted', None, False, False))
+        self.assertGated()
+        self.assertEqual(self.provider.quota_calls, 1)  # local time alone never restores quota
+        self.observe(body('0s', refresh=None))  # explicit read confirms replenishment
+        self.submit('gpu')
+
+    def test_outdated_window_cannot_overwrite_newer_evidence(self):
+        self.observe(body('108000s', refresh='2026-12-19T00:00:00Z'))
+        self.provider.replies.append(body('0s', refresh='2026-12-12T00:00:00Z'))  # earlier window
+        with self.assertRaises(RunnerError) as e:
+            self.engine.quota(self.account)
+        q = self.store.gpu_quota(self.aid)
+        self.assertEqual((e.exception.code, q['availability'], q['refresh_at'], q['used_seconds'], q['last_read_error']['code']),
+                         ('OUTDATED_QUOTA', 'exhausted', '2026-12-19T00:00:00.000000Z', 108000.0, 'OUTDATED_QUOTA'))
+        self.assertGated()
+
+    def test_read_requested_before_savekernel_refusal_cannot_clear_it(self):
+        def refused_during_read():
+            self.provider.during_read = None
+            self.clock.value = '2026-12-10T08:00:01.000000Z'
+            reject = lambda run, stage: _classify({'error': 'GPU quota exceeded'}, run['metadata']['id'], run['compute'])
+            with patch.object(self.provider, 'push', side_effect=reject):
+                self.assertEqual(self.submit('gpu')['code'], 'GPU_QUOTA')
+            self.clock.value = '2026-12-10T08:00:02.000000Z'
+        self.provider.during_read = refused_during_read
+        self.provider.replies.append(LIVE)  # reflects the account before the refusal
+        snap = self.engine.quota(self.account)
+        self.assertEqual((snap['availability'], snap['source']), ('exhausted', 'SaveKernel'))
+        self.assertGated()
+        self.clock.value = '2026-12-10T08:00:03.000000Z'
+        self.observe(LIVE)  # requested after the refusal: newer provider evidence wins
+        self.submit('gpu')
+
+    def test_simultaneous_rechecks_share_one_provider_read(self):
+        self.observe(body('108000s'))
+        self.clock.value = REFRESH
+        self.provider.delay = .5
+        self.provider.replies.extend([body('0s', refresh='2026-12-19T00:00:00Z')] * 6)
+        barrier, errors = threading.Barrier(6), []
+        def worker():
+            barrier.wait()
+            try:
+                self.engine._gpu_quota_gate(self.account, self.provider)
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join(30)
+        self.assertEqual((errors, self.provider.quota_calls, self.store.gpu_quota(self.aid)['availability']),
+                         ([], 2, 'available'))
+
+    def test_retry_after_defers_recheck_without_recording_a_failure(self):
+        self.observe(body('108000s'))
+        self.clock.value = REFRESH
+        self.store.record_rate_limit(self.aid, 60)
+        with self.assertRaises(RunnerError) as e:
+            self.submit('gpu')
+        q = self.store.gpu_quota(self.aid)
+        self.assertEqual((e.exception.code, self.provider.quota_calls, q['last_read_error'], q['recheck_due']),
+                         ('RATE_LIMIT', 1, None, True))
+        self.clock.value = '2026-12-12T00:01:00.000000Z'
+        self.provider.replies.append(body('0s', refresh='2026-12-19T00:00:00Z'))
+        self.submit('gpu')
+        self.assertEqual((self.provider.quota_calls, self.provider.sends), (2, ['gpu']))
 
 
 if __name__ == '__main__':

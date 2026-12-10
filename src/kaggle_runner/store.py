@@ -222,6 +222,11 @@ class Store:
             values = json.loads(obs['evidence']) if obs else dict.fromkeys(cls._QUOTA_FIELDS)
             if not isinstance(values, dict):
                 raise ValueError
+            # A read is only as new as its request: a SaveKernel quota refusal recorded after
+            # the read was requested is not superseded by that read (older rows: record time).
+            requested_at = values.get('requested_at') or (obs['at'] if obs else None)
+            if not isinstance(requested_at, (str, type(None))):
+                raise ValueError
             values = {k: values.get(k) for k in cls._QUOTA_FIELDS}
             failure = json.loads(fail['evidence']) if fail else None
         except (TypeError, ValueError, RecursionError):
@@ -229,7 +234,7 @@ class Store:
         t = now()
         total, used = values['total_seconds'], values['used_seconds']
         remaining = max(0.0, total - used) if total is not None and used is not None else None
-        if rej and (not obs or rej['sequence'] > obs['sequence']):
+        if rej and (not obs or rej['sequence'] > obs['sequence'] or rej['at'] >= requested_at):
             availability, source = 'exhausted', 'SaveKernel'
         elif obs:
             source = 'GetAcceleratorQuotaStatistics'
@@ -239,15 +244,20 @@ class Store:
         age = (datetime.fromisoformat(t) - datetime.fromisoformat(obs['at'])).total_seconds() if obs else None
         refresh_at = values['refresh_at']
         refresh_due = bool(refresh_at and t >= refresh_at)
-        last_check = max(obs['at'] if obs else '', fail['at'] if fail else '')
+        # Automatic recheck while exhausted: only after the provider refresh time, only until a
+        # successful read made after that time, and at most once per QUOTA_FRESH_SECONDS after
+        # a failed read, so a transient failure delays but never permanently blocks recovery.
+        observed_since = bool(obs and refresh_at and obs['at'] >= refresh_at)
+        failed_recently = bool(fail and refresh_at and fail['at'] >= refresh_at and
+                               (datetime.fromisoformat(t) - datetime.fromisoformat(fail['at'])).total_seconds()
+                               < QUOTA_FRESH_SECONDS)
         return {'scope': 'account', 'account_id': account_id, 'category': 'gpu', 'source': source,
                 'availability': availability, **{k: values[k] for k in cls._QUOTA_FIELDS if k != 'refresh_at'},
                 'remaining_seconds': remaining, 'refresh_at': refresh_at, 'observed_at': obs['at'] if obs else None,
                 'age_seconds': age, 'fresh_for_seconds': QUOTA_FRESH_SECONDS,
                 'freshness': 'never_observed' if not obs else 'fresh' if age <= QUOTA_FRESH_SECONDS else 'stale',
                 'refresh_due': refresh_due,
-                # One automatic recheck per provider refresh boundary, only while exhausted.
-                'recheck_due': availability == 'exhausted' and refresh_due and last_check < refresh_at,
+                'recheck_due': availability == 'exhausted' and refresh_due and not observed_since and not failed_recently,
                 'last_read_error': ({'code': failure.get('code'), 'at': fail['at']}
                                     if fail and (not obs or fail['sequence'] > obs['sequence']) else None),
                 'exhausted_by': {'run_id': rej['run_id'], 'at': rej['at']} if source == 'SaveKernel' else None,
@@ -268,16 +278,27 @@ class Store:
         with self._tx() as db:
             self._check_gpu_quota(db, account_id)
 
-    def record_quota(self, account_id, observed=None, error=None):
+    def record_quota(self, account_id, observed=None, error=None, requested_at=None):
+        outdated = False
         with self._tx(True) as db:
             self._pool(db, account_id, 'gpu')
+            if error is None:
+                if not isinstance(observed, dict) or set(observed) != set(self._QUOTA_FIELDS):
+                    raise RunnerError('MALFORMED_QUOTA', 'Malformed quota observation.', 7)
+                # A reply for an earlier quota window than already recorded is outdated provider
+                # data: recorded as a failed read, it never changes availability.
+                previous = self._gpu_quota(db, account_id)['refresh_at']
+                outdated = bool(previous and observed['refresh_at'] and observed['refresh_at'] < previous)
+                error = 'OUTDATED_QUOTA' if outdated else None
             if error is not None:
                 self._event(db, account_id, 'GPU_QUOTA_READ_FAILED', evidence=json.dumps({'code': str(error)}))
             else:
-                if not isinstance(observed, dict) or set(observed) != set(self._QUOTA_FIELDS):
-                    raise RunnerError('MALFORMED_QUOTA', 'Malformed quota observation.', 7)
-                self._event(db, account_id, 'GPU_QUOTA_OBSERVED', evidence=json.dumps(observed))
-            return self._gpu_quota(db, account_id)
+                evidence = {**observed, 'requested_at': requested_at} if requested_at else observed
+                self._event(db, account_id, 'GPU_QUOTA_OBSERVED', evidence=json.dumps(evidence))
+            snapshot = self._gpu_quota(db, account_id)
+        if outdated:
+            raise RunnerError('OUTDATED_QUOTA', 'Provider quota window precedes recorded evidence; not applied.', 7)
+        return snapshot
 
     @contextmanager
     def quota_lock(self, account_id):

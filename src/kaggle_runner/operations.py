@@ -52,15 +52,17 @@ class Engine:
         self._adapter(account)
         return {'account_id': account['account_id'], 'username': account['username']}
 
-    def quota(self, account, _adapter=None):
+    def quota(self, account, _adapter=None, _seen=None):
         """Explicit provider GPU quota read, single-flight per account across processes.
 
         A caller that waited while another process recorded a new outcome reuses it
         instead of issuing a redundant query. Failures are recorded and never change
-        availability; an active provider backoff is not a read attempt.
+        availability; an active provider backoff is not a read attempt. The request
+        time is stored with the observation so it cannot supersede a SaveKernel quota
+        refusal recorded while the read was in flight.
         """
         aid = account['account_id']
-        seen = self.store.gpu_quota(aid)['sequence']
+        seen = self.store.gpu_quota(aid)['sequence'] if _seen is None else _seen
         with self.store.quota_lock(aid):
             current = self.store.gpu_quota(aid)
             if current['sequence'] != seen:
@@ -69,21 +71,24 @@ class Engine:
                     raise RunnerError(failure['code'], 'Concurrent quota read failed; observation retained.', 7)
                 return {**current, 'queried': False}
             self.store.check_provider(aid)
+            from . import store as clock
+            requested_at = clock.now()
             try:
                 observed = (_adapter or self._adapter(account)).quota()
             except RunnerError as exc:
                 self.store.record_quota(aid, error=exc.code)
                 raise
-            return {**self.store.record_quota(aid, observed), 'queried': True}
+            return {**self.store.record_quota(aid, observed, requested_at=requested_at), 'queried': True}
 
     def _gpu_quota_gate(self, account, adapter=None):
         """Local gate before GPU dispatch. No provider call unless the cached exhausted
-        observation has reached its provider-reported refresh time (one recheck per boundary)."""
+        observation has reached its provider-reported refresh time (see Store recheck_due).
+        Callers that decided to recheck from the same snapshot share one provider read."""
         aid = account['account_id']
         quota = self.store.gpu_quota(aid)
         if quota['recheck_due'] and adapter is not None:
             try:
-                self.quota(account, adapter)
+                self.quota(account, adapter, _seen=quota['sequence'])
             except RunnerError:
                 pass  # recorded; the gate below reports the retained exhaustion
         self.store.check_gpu_quota(aid)
