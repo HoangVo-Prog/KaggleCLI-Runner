@@ -7,9 +7,10 @@ name = "kaggle-notebook-agent"
 version = "0.1.0"
 description = "A small Windows-first workflow for running local notebooks on Kaggle."
 requires-python = ">=3.11"
-dependencies = ["python-dotenv>=1.0"]
+dependencies = ["python-dotenv>=1.0", "kaggle==2.2.5", "kagglesdk==0.1.38"]
 
 [project.scripts]
+kgr = "kaggle_runner.cli:main"
 kaggle-notebook = "kaggle_agent.cli:main"
 kaggle-agent = "kaggle_agent.harness.cli:main"
 

@@ -1,5 +1,15 @@
 # KaggleCLI-Runner
 
+## Execution manager (`kgr`)
+
+The account-aware execution manager uses a local SQLite ledger, not the older objective workflow. On Windows with Python 3.11 use the `kgr` entry point after installing the project, or set `$env:PYTHONPATH='src'` and invoke `python -m kaggle_runner`. `configure --owner USERNAME` creates the one-account ledger. `slots --cached`, `list` and `report --cached` work without Kaggle credentials; online operations require `KAGGLE_API_TOKEN` for the configured principal. Do not put credentials in source or on the command line.
+
+**Every submission publishes the source and requests internet access.** Only submit content intended for publication. No live workload is authorized by the offline tests. `submit FILE --compute cpu|gpu` accepts repeatable `--dataset owner/name`, `--model owner/name/framework/variation/version`, and optional `--key`. Ordinary unkeyed submits are new execution intents. Use `status`, `logs`, `output` and `recover` with the local run ID. See the [execution contract and limitations](KaggleCLI-Runner-Design.md).
+
+CPU (5) and GPU (2) admission are independent within an account. Their sum (7) is informative, not a shared admission pool or a guarantee of seven concurrent remote executions. Do not delete the ledger to free a slot. Back up the entire state root while CLI writers are stopped, not just the database. State is local to one Windows user and machine.
+
+## Historical objective workflow
+
 **V5 candidate:** for registered objectives, use [objective orchestration](docs/objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
 
 Windows-first execution toolkit for Codex CLI. Give Codex a notebook and research objective; Codex plans the experiments, generates configurations, uses the Runner to execute on Kaggle, and diagnoses and recovers technical failures until the two completion milestones are met or a genuine blocker remains. No separate scheduler or agent framework.
