@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import getpass
 from hashlib import sha256
 import json
 import os
@@ -15,39 +14,20 @@ from .errors import RunnerError
 from . import inputs
 
 
-@contextmanager
-def dispatch_guard(directory):
-    """Nonblocking OS lock for a single run. Never shared between independent pushes."""
-    import msvcrt
-    with (directory / 'dispatch.lock').open('a+b') as lock:
-        lock.seek(0)
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            yield False
-        else:
-            try:
-                yield True
-            finally:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-
-
-def _snapshot(directory, name, data):
-    target = directory / name
-    temp = target.with_suffix('.tmp')
-    with temp.open('xb') as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    temp.replace(target)
-    return target
-
-
-def _can_read_source(run):
-    path = Path(run['snapshot'])
-    return (path.is_file() and sha256(path.read_bytes()).hexdigest() == run['sha256'] and
-            json.loads((path.parent / 'kernel-metadata.json').read_text(encoding='utf-8')) == run['metadata'])
+def operator_identity():
+    """Windows-safe operator attribution; getpass.getuser() imports pwd if env is sparse."""
+    for name in ('USERNAME', 'USER', 'LOGNAME'):
+        if os.environ.get(name, '').strip():
+            return os.environ[name].strip()
+    try:
+        import ctypes
+        size = ctypes.c_ulong(257)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.advapi32.GetUserNameW(buffer, ctypes.byref(size)) and buffer.value:
+            return buffer.value
+    except (AttributeError, OSError):
+        pass
+    raise RunnerError('OPERATOR_UNKNOWN', 'Cannot attribute operator identity for recovery evidence.', 2)
 
 
 class Engine:
@@ -59,7 +39,12 @@ class Engine:
         self.adapter_factory = adapter_factory
 
     def _adapter(self, account):
+        aid = account['account_id']
+        self.store.check_provider(aid)  # Before adapter setup, including token introspection.
         adapter = self.adapter_factory(account)
+        if hasattr(adapter, 'bind_provider_limits'):
+            adapter.bind_provider_limits(lambda: self.store.check_provider(aid),
+                                         lambda delay: self.store.record_rate_limit(aid, delay))
         adapter.verify()
         return adapter
 
@@ -67,27 +52,61 @@ class Engine:
         self._adapter(account)
         return {'account_id': account['account_id'], 'username': account['username']}
 
-    def quota(self, account):
-        return self._adapter(account).quota()
+    def quota(self, account, _adapter=None):
+        """Explicit provider GPU quota read, single-flight per account across processes.
+
+        A caller that waited while another process recorded a new outcome reuses it
+        instead of issuing a redundant query. Failures are recorded and never change
+        availability; an active provider backoff is not a read attempt.
+        """
+        aid = account['account_id']
+        seen = self.store.gpu_quota(aid)['sequence']
+        with self.store.quota_lock(aid):
+            current = self.store.gpu_quota(aid)
+            if current['sequence'] != seen:
+                failure = current['last_read_error']
+                if failure:
+                    raise RunnerError(failure['code'], 'Concurrent quota read failed; observation retained.', 7)
+                return {**current, 'queried': False}
+            self.store.check_provider(aid)
+            try:
+                observed = (_adapter or self._adapter(account)).quota()
+            except RunnerError as exc:
+                self.store.record_quota(aid, error=exc.code)
+                raise
+            return {**self.store.record_quota(aid, observed), 'queried': True}
+
+    def _gpu_quota_gate(self, account, adapter=None):
+        """Local gate before GPU dispatch. No provider call unless the cached exhausted
+        observation has reached its provider-reported refresh time (one recheck per boundary)."""
+        aid = account['account_id']
+        quota = self.store.gpu_quota(aid)
+        if quota['recheck_due'] and adapter is not None:
+            try:
+                self.quota(account, adapter)
+            except RunnerError:
+                pass  # recorded; the gate below reports the retained exhaustion
+        self.store.check_gpu_quota(aid)
 
     def _folder(self, account, run_id):
-        return Path(self.store.root) / 'runs' / account['account_id'] / run_id
+        return self.store.run_dir(account['account_id'], run_id)
 
     @staticmethod
     def _owner(account, run):
         if not run or run['account_id'] != account['account_id']:
             raise RunnerError('OWNER_MISMATCH', 'Run does not belong to the requested account.', 3)
 
-    def _receipt(self, account, run, receipt):
-        fields = dict(receipt or {})
+    def _receipt(self, account, run, receipt, *, observed_status=None):
+        fields = {k:v for k,v in receipt.items() if k in ('phase','code','mismatch','ref','url','version','kernel_id','retry_after')} if isinstance(receipt,dict) else {'code':'INVALID_RECEIPT'}
+        if observed_status is not None:
+            fields['observed_status'] = observed_status
         phase = fields.pop('phase', 'UNCERTAIN')
         if phase not in ('TRACKED', 'REJECTED', 'UNCERTAIN'):
             phase, fields = 'UNCERTAIN', {'code': 'INVALID_RECEIPT'}
         if phase == 'TRACKED' and (fields.get('ref') != run['metadata']['id'] or
                                    type(fields.get('version')) is not int or fields['version'] < 1):
             phase, fields = 'UNCERTAIN', {'code': 'UNATTRIBUTED_RECEIPT'}
-        self.store.settle(account['account_id'], run['run_id'], phase, **fields)
-        return self.store.get(run['run_id'])
+        return self.store.settle(account['account_id'], run['run_id'], phase, revision=run['revision'], **fields)
 
     def submit(self, account, prepared, key=None):
         aid = account['account_id']
@@ -97,7 +116,12 @@ class Engine:
             existing = self.store.by_key(aid, key)
             if existing:
                 return self._replay(existing, prepared)
+        gpu = prepared['compute'] == 'gpu'
+        if gpu and not self.store.gpu_quota(aid)['recheck_due']:
+            self.store.check_gpu_quota(aid)  # confirmed exhaustion: no network at all
         adapter = self._adapter(account)
+        if gpu:
+            self._gpu_quota_gate(account, adapter)
         failures = self.refresh(account, compute=prepared['compute'], _adapter=adapter)
         for failure in failures:
             if failure['code'] in ('AUTH', 'AUTH_FAILED', 'RATE_LIMIT', 'RATE_LIMITED') or failure.get('exit_code') == 3:
@@ -105,18 +129,13 @@ class Engine:
         rid = str(uuid4())
         slug = 'run-' + rid.replace('-', '')
         metadata = inputs.manifest(prepared, account['username'], slug)
-        folder = self._folder(account, rid)
-        folder.mkdir(parents=True, exist_ok=False)
+        self.store.create_run_dir(aid, rid)
         reserved = False
         try:
-            with dispatch_guard(folder) as acquired:
-                if not acquired:
-                    raise RunnerError('RUN_BUSY', 'This dispatch is already claimed.')
-                # The lock lives outside the two-file Kaggle package.
-                stage = folder / 'package'
-                stage.mkdir()
-                path = _snapshot(stage, metadata['code_file'], prepared['body'])
-                _snapshot(stage, 'kernel-metadata.json', json.dumps(metadata).encode('utf-8'))
+            with self.store.sender_lock(aid, rid):
+                path = self.store.put_snapshot(aid, rid, metadata['code_file'], prepared['body'])
+                stage = path.parent
+                self.store.put_snapshot(aid, rid, 'kernel-metadata.json', json.dumps(metadata).encode('utf-8'))
                 run = {k: prepared[k] for k in ('source_name', 'kind', 'sha256', 'fingerprint', 'compute', 'timeout_seconds')}
                 run.update(run_id=rid, metadata=metadata, expected_slug=slug, key=key, snapshot=str(path))
                 try:
@@ -130,22 +149,21 @@ class Engine:
                     return self._replay(stored, prepared)
                 reserved = True
                 try:
-                    if not _can_read_source(stored):
-                        raise RunnerError('SNAPSHOT_CHANGED', 'Snapshot integrity check failed before dispatch.', 10)
-                    self.store.claim(aid, rid)
-                except (OSError, ValueError, RunnerError):
+                    body = self.store.read_snapshot(stored)
+                    claimed = self.store.claim(aid, rid)
+                except RunnerError as exc:
                     if self.store.get(rid)['phase'] == 'RESERVED':
-                        self.store.settle(aid, rid, 'NOT_SENT', code='CLAIM_FAILED')
+                        self.store.settle(aid, rid, 'NOT_SENT', revision=stored['revision'], code=exc.code)
                     raise
-                # Only this claimant sends; never call push again after an exception.
+                # Production uses the verified immutable bytes, not a second file read.
                 try:
-                    receipt = adapter.push(self.store.get(rid), stage)
+                    receipt = adapter.push({**claimed, '_snapshot_bytes': body}, stage)
                 except Exception as e:
                     receipt = {'phase': 'UNCERTAIN', 'code': e.code if isinstance(e, RunnerError) else 'LOST_RECEIPT'}
-                return self._receipt(account, stored, receipt)
+                return self._receipt(account, claimed, receipt)
         finally:
             if not reserved:
-                shutil.rmtree(folder, ignore_errors=True)
+                self.store.discard_unreserved(aid, rid)
 
     @staticmethod
     def _replay(run, prepared):
@@ -154,10 +172,17 @@ class Engine:
         return run
 
     def refresh(self, account, compute=None, run_id=None, _adapter=None):
+        from .kaggle import read_deadline
+        deadline = time.monotonic() + 30
+        with read_deadline(deadline):
+            return self._refresh(account, compute, run_id, _adapter, deadline)
+
+    def _refresh(self, account, compute, run_id, _adapter, deadline):
+        from datetime import datetime, timezone
         aid = account['account_id']
         rows = [self.store.get(run_id)] if run_id else self.store.active(aid, compute)
         issues = []
-        deadline = time.monotonic() + 30
+        stop = None
         adapter = _adapter
         for row in rows:
             self._owner(account, row)
@@ -165,53 +190,70 @@ class Engine:
             if row['phase'] not in ('RESERVED','TRACKED','DISPATCHING','UNCERTAIN'):
                 if not (run_id and row['phase'] == 'OPERATOR_RESOLVED' and row.get('version')):
                     continue
-            if time.monotonic() >= deadline:
-                issues.append({'run_id':rid, 'code':'REFRESH_DEADLINE', 'exit_code':7})
+            if stop or time.monotonic() >= deadline:
+                code, exit_code = stop or ('REFRESH_DEADLINE', 7)
+                issues.append({'run_id':rid, 'code':code, 'exit_code':exit_code, 'skipped':True,
+                               'at':datetime.now(timezone.utc).isoformat()})
                 continue
+            current = row  # revision that authorized this observation, even on failure
             try:
                 if row['phase'] in ('TRACKED','OPERATOR_RESOLVED'):
                     adapter = adapter or self._adapter(account)
                     status = adapter.status(row)
                     self.store.observe(aid, rid, row['revision'], status)
                 else:
-                    folder = self._folder(account, rid)
-                    with dispatch_guard(folder) as acquired:
-                        if not acquired:
-                            continue
+                    with self.store.sender_lock(aid, rid):
                         current = self.store.get(rid)
                         if row['revision'] != current['revision']:
                             continue
                         if current['phase'] == 'RESERVED':
-                            self.store.settle(aid, rid, 'NOT_SENT', code='INTERRUPTED_BEFORE_DISPATCH')
+                            self.store.settle(aid, rid, 'NOT_SENT', revision=current['revision'], code='INTERRUPTED_BEFORE_DISPATCH')
                             continue
                         if current['phase'] == 'DISPATCHING':
-                            self.store.settle(aid, rid, 'UNCERTAIN', code='INTERRUPTED_DISPATCH')
+                            current = self.store.settle(aid, rid, 'UNCERTAIN', revision=current['revision'], code='INTERRUPTED_DISPATCH')
+                        body = self.store.read_snapshot(current)
                         adapter = adapter or self._adapter(account)
-                        if not _can_read_source(current):
-                            raise RunnerError('SNAPSHOT_CHANGED', 'Cannot attribute version without original snapshot.', 10)
-                        receipt = adapter.reconcile(current, Path(current['snapshot']).parent)
-                        if receipt and receipt.get('phase') == 'TRACKED':
-                            current = self._receipt(account, current, receipt)
-                            if current['phase'] == 'TRACKED':
-                                self.store.observe(aid, rid, current['revision'], adapter.status(current))
-            except (RunnerError, OSError) as e:
-                code = getattr(e, 'code', 'READ_FAILED')
+                        receipt = adapter.reconcile({**current, '_snapshot_bytes':body}, Path(current['snapshot']).parent)
+                        if receipt is None:
+                            if run_id:
+                                raise RunnerError('EXACT_VERSION_UNRESOLVED', 'No attributable exact version.', 6)
+                            continue
+                        if not isinstance(receipt,dict):
+                            raise RunnerError('INVALID_REMOTE_RESPONSE','Invalid reconciliation result.',7)
+                        if (receipt.get('phase') != 'TRACKED' or receipt.get('ref') != current['metadata']['id']
+                                or type(receipt.get('version')) is not int or receipt['version'] <= 0):
+                            raise RunnerError('INVALID_REMOTE_RESPONSE','Unattributable reconciliation result.',7)
+                        candidate = {**current, 'ref':receipt['ref'], 'version':receipt['version']}
+                        try:
+                            status = adapter.status(candidate)
+                        except (RunnerError,OSError):
+                            # Identity was established even when the subsequent read failed.
+                            current = self._receipt(account,current,receipt)
+                            raise
+                        self._receipt(account,current,receipt,observed_status=status)
+            except (RunnerError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+                # Malformed shapes become a typed, recorded read failure; the hold is retained.
+                code = getattr(e, 'code', 'READ_FAILED' if isinstance(e, OSError) else 'INVALID_REMOTE_RESPONSE')
                 exit_code = getattr(e, 'exit_code', 7)
-                issues.append({'run_id': rid, 'code': code, 'exit_code': exit_code})
-                if code == 'STALE_REVISION':
+                issues.append({'run_id': rid, 'code': code, 'exit_code': exit_code, 'skipped': False,
+                               'at':datetime.now(timezone.utc).isoformat()})
+                if code in ('STALE_REVISION','BUSY'):
                     issues.pop()  # a competing refresher committed newer evidence
                     continue
                 try:
-                    current = self.store.get(rid)
                     if current['phase'] in ('TRACKED', 'OPERATOR_RESOLVED'):
-                        self.store.observe(aid, rid, row['revision'], None, error=code)
+                        failed = self.store.observe(aid, rid, current['revision'], None, error=code, strict=True)
                     elif current['phase'] in ('UNCERTAIN', 'DISPATCHING'):
-                        self.store.recovery_failed(aid, rid, current['revision'], code)
+                        failed = self.store.recovery_failed(aid, rid, current['revision'], code)
+                    else:
+                        failed = None
+                    if failed and failed['revision'] == current['revision']+1 and failed.get('read_error') == code:
+                        issues[-1]['revision'] = failed['revision']
                 except RunnerError as conflict:
                     if conflict.code not in ('STALE_REVISION', 'BUSY'):
                         raise
-                if exit_code == 3 or code in ('RATE_LIMIT', 'RATE_LIMITED'):
-                    break
+                if exit_code == 3 or code in ('RATE_LIMIT', 'RATE_LIMITED', 'REFRESH_DEADLINE'):
+                    stop = (code, exit_code)
         return issues
 
     def retrieve(self, account, run, kind, destination=None):
@@ -222,18 +264,17 @@ class Engine:
         if kind == 'logs':
             text = adapter.logs(run)
             if destination is None:
-                return {'text': text, 'available': bool(text)}
-            path = Path(destination).absolute()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('x', encoding='utf-8') as f:
-                f.write(text)
-            manifest = {'path': str(path), 'available': bool(text)}
+                return {'text': text, 'available': True, 'empty': not text}
+            from .kaggle import save_log
+            manifest = save_log(destination, text)
+            path = manifest['path']
         elif kind == 'output':
             path = Path(destination or (self._folder(account, run['run_id']) / 'output')).absolute()
             manifest = {'path': str(path), 'files': adapter.output(run, path)}
         else:
             raise RunnerError('INVALID_OPERATION', 'Expected logs or output.', 2)
-        self.store.record_artifact(account['account_id'], run['run_id'], run['revision'], kind, path, manifest)
+        manifest.update(ref=run['ref'], version=run['version'])
+        self.store.record_artifact(account['account_id'], run['run_id'], kind, path, manifest)
         return manifest
 
     def recover(self, account, run, disposition=None, evidence=None, reason=None, evidence_at=None):
@@ -251,12 +292,10 @@ class Engine:
         current = self.store.get(rid)
         if not disposition:
             return current
-        if current['phase'] == 'UNCERTAIN' and not failures:
-            current = self.store.recovery_failed(aid, rid, current['revision'], 'EXACT_VERSION_UNRESOLVED')
-        elif not failures:
+        if not any(f.get('revision') == current['revision'] for f in failures):
             raise RunnerError('RECOVERY_CONFLICT', 'Run does not have a failed current reconciliation.')
         if isinstance(evidence, dict):
             evidence_at, evidence = evidence.get('at'), evidence.get('detail')
         return self.store.operator_resolve(aid, rid, current['revision'], disposition=disposition,
                                            evidence_at=evidence_at, evidence=evidence, reason=reason,
-                                           operator=getpass.getuser())
+                                           operator=operator_identity())

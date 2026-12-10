@@ -46,7 +46,7 @@ def build_parser():
         s.add_argument('--cached', action='store_true', help='use the local ledger only')
         if name == 'slots':
             s.add_argument('--quota', action='store_true')
-            s.add_argument('--details', action='store_true')
+            s.add_argument('--details', action='store_true', help='explicitly request pool details (already included by default)')
         else:
             s.add_argument('--compute', choices=['cpu', 'gpu'])
             s.add_argument('--since')
@@ -100,6 +100,14 @@ def run_view(run):
               'mismatch', 'started_at', 'ended_at', 'duration_seconds', 'timing_provenance',
               'timeout_seconds', 'disposition')
     row = {k: run.get(k) for k in fields}
+    # accepted_at in schema 1 is when this installation learned of acceptance,
+    # including delayed reconciliation. It is not a provider execution timestamp.
+    row.update(provider_url=run.get('provider_url'), attributed_at=row['accepted_at'],
+               provider_accepted_at=None, timing_provenance='no_exact_execution_endpoints',
+               observation_freshness=('stale_after_read_error' if row['read_error_at'] else
+                                      'last_known' if row['observed_at'] else 'never_observed'))
+    if row['ref'] and row['version'] and row['accepted_at']:
+        row['url'] = 'https://www.kaggle.com/code/' + row['ref']
     meta = run.get('metadata') or {}
     row.update(accelerator=meta.get('machine_shape'), datasets=meta.get('dataset_sources', []),
                models=meta.get('model_sources', []), artifacts=run.get('artifacts', {}))
@@ -186,15 +194,17 @@ def handle(args, root, adapter_factory, result):
             result['runs'] = [run_view(r) for r in result['runs']]
             result['history_filters'] = {'since': since, 'until': until, 'compute': args.compute, 'limit': args.limit}
         elif op == 'slots':
-            result.update(store.slots(aid))
-            if args.quota and not errors:
-                result['quota'] = read(eng.quota, account)
+            quota = read(eng.quota, account) if args.quota and not errors else None
+            result.update(store.slots(aid))  # gpu_quota then reflects this read
+            if quota:
+                result['quota'] = {'queried': quota['queried'], 'observed_at': quota['observed_at']}
         elif run_id:
             result['run'] = run_view(store.get(run_id))
         else:
             result.update(store.slots(aid))
         if 'cpu' in result:
-            result['accounts'] = [{**identity, 'pools': {c: result[c] for c in ('cpu', 'gpu')}, 'total': result['total'], 'errors': errors}]
+            result['accounts'] = [{**identity, 'pools': {c: result[c] for c in ('cpu', 'gpu')}, 'total': result['total'],
+                                   'gpu_quota': result.get('gpu_quota'), 'errors': errors}]
         for issue in errors:
             issue.setdefault('account_id', aid)
         result['partial'] = bool(errors)
@@ -240,7 +250,7 @@ def describe_run(row):
     identity = row.get('ref') or 'no confirmed remote ref'
     location = f"{identity} v{row['version']}" if row.get('version') else identity
     lines = [f"  {row['run_id']}  {row['source_name']}  {row['compute']}  {row['phase']}  {row.get('raw_status') or 'no remote observation'}",
-             f"    {location}; created {row['created_at']}; dispatched {row.get('dispatched_at') or 'unknown'}; accepted {row.get('accepted_at') or 'unknown'}",
+             f"    {location}; created {row['created_at']}; dispatched {row.get('dispatched_at') or 'unknown'}; acceptance recorded locally {row.get('attributed_at') or 'unknown'}",
              f"    observed {row.get('observed_at') or 'unknown'}; execution start {row.get('started_at') or 'unknown'}; end {row.get('ended_at') or 'unknown'}"]
     for name in ('url', 'accelerator', 'datasets', 'models', 'read_error', 'read_error_at', 'mismatch', 'code', 'artifacts', 'disposition'):
         if row.get(name):
@@ -249,11 +259,30 @@ def describe_run(row):
     return '\n'.join(''.join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in line) for line in lines)
 
 
+def quota_line(q):
+    hours = lambda s: 'unknown' if s is None else f'{s / 3600:.2f}h'
+    text = (f"GPU quota {q['availability']} ({q['freshness']}, source {q['source'] or 'none'}, observed {q['observed_at'] or 'never'}): "
+            f"used {hours(q['used_seconds'])} of {hours(q['total_seconds'])}; remaining {hours(q['remaining_seconds'])}; "
+            f"reserved {hours(q['reserved_seconds'])}; provider refresh {q['refresh_at'] or 'unknown'}")
+    if q.get('refresh_due'):
+        text += '; refresh time passed, run kgr slots --quota to observe'
+    if q.get('last_read_error'):
+        text += f"; last read failed {q['last_read_error']['code']} at {q['last_read_error']['at']}"
+    if q.get('exhausted_by'):
+        text += f"; SaveKernel quota rejection {q['exhausted_by']['run_id']} at {q['exhausted_by']['at']}"
+    return text
+
+
 def human(data):
     ident = data.get('account') or {}
     lines = [f"{data['generated_at']}  {data['operation']}  {ident.get('username', '')}  {data['reason_code']}".strip()]
     if data.get('cached'):
         lines.append('Cached ledger; no remote reads.')
+    if data.get('provider_throttle'):
+        throttle = data['provider_throttle']
+        lines.append(f"Account provider rate limit ({'active' if throttle['active'] else 'expired'}); observed {throttle['observed_at']}; not before {throttle['not_before']}")
+    if data.get('gpu_quota'):
+        lines.append(quota_line(data['gpu_quota']))
     for name in ('cpu', 'gpu', 'total'):
         if name in data:
             pool = data[name]
@@ -290,6 +319,9 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
     except RunnerError as exc:
         result.update(reason_code=exc.code, error=exc.message, run_id=exc.run_id or result.get('run_id'))
         exit_code = exc.exit_code
+    except Exception:  # Keep the envelope; never echo raw provider/storage text.
+        result.update(reason_code='INTERNAL_ERROR', error='Unexpected internal failure; ledger state preserved.')
+        exit_code = 1
     result['generated_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     print(json.dumps(result, ensure_ascii=True, default=str) if '--json' in argv else human(result))
     return exit_code

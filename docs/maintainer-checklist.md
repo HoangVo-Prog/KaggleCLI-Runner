@@ -1,37 +1,26 @@
-# Maintainer checklist — before declaring agent readiness
+# Maintainer checklist
 
-**V5 candidate:** for registered objectives, use [objective orchestration](objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
+## Offline verification on Windows
 
-This is a development checklist, not mandatory reading for routine notebook execution. The workflow design deliberately uses the current CLI; it adds no new orchestration engine, remote capability, or state backend. Apply minimal code changes only for demonstrated gaps. Do not report readiness based on documentation alone.
+Use the existing Python 3.11 environment. Do not import the high-level `kaggle` package to inspect its version: it can authenticate during import. Read installed distribution metadata instead. Never run regression tests with a real token, real home, or production state. Use a fresh temporary source tree, profile/config/app-data directories and synthetic credentials. Deny network in children as well as the test parent. Test fake HTTP at the transport boundary; do not authenticate against Kaggle or use a real push as a connectivity check.
 
-## Implementation verification
+From the repository root, `& 'D:\Miniconda\envs\python_311\python.exe' tools\offline_tests.py` builds that disposable standalone test tree and runs discovery. Its startup guard also denies sockets to Python children and disallows unguarded executables. This guard is for reviewed test code, not a sandbox for arbitrary programs. `tools\verify_wheel.py` builds in a separate temporary directory and inspects contents without installing.
 
-Review these concrete gaps against the current source and add focused regressions where needed:
+Equivalent discovery commands **inside that isolation**:
 
-1. **Cross-attempt duplicate prevention.** `prepare_experiment()` currently derives a kernel slug from a name (truncated to 50 characters); `submit()` primarily guards the selected run ID. Prove that an older submitting, uncertain, queued, running or cancellation-uncertain sibling (same experiment or kernel) cannot be bypassed by preparing a new run, by a name collision, or by competing local processes. Reject unsafe target reuse before push with an appropriate lock/check; preserve independent concurrency. Do not infer terminal state from missing observations. Verify prepared notebook/settings have not drifted before submission.
-2. **Objective completeness.** The manifest is an agent-maintained inventory; `progress` accepts explicit TOML paths and does not discover it. Verify Codex passes all required configs and checks all attempts before claiming both phases complete. Prefer the existing CLI; add only a small manifest-reading helper if real usability evidence requires it, not another status ledger. Ensure local state survives session reset.
-3. **Evidence and completion.** Current projections accept execution-start artifact timestamps and use latest attempt validation. Test that unrelated/stale artifacts, empty log observations, missing outputs, or an unresolved older attempt cannot be used to claim completion. Validate actual run/condition identity and check files when needed. Keep user/Codex technical attestation distinct from automatic checks. Test commands' actual result/exit contracts, including exit-zero upstream errors. Avoid changing command interfaces unnecessarily.
-4. **Budget and identity.** Experiment identity is currently based on absolute config path. Test cumulative budget/retry preservation for corrected attempts and no accidental reauthorization from relocation, stale prepared copies or duplicate concurrent submissions. Keep conservative device-hour accounting separate from observed quota-hours. Validate recovery envelope and do not manufacture an authorization.
-5. **Queue recovery.** Verify detection, durable deadline, exact-target checks, terminal settlement and no replacement before resolution. Autonomous remote cancellation remains unavailable without verified session identity; do not expand browser automation or claim live support. A naturally started queued run is not a cancellation success.
+```powershell
+$py = 'D:\Miniconda\envs\python_311\python.exe'
+$env:PYTHONPATH = (Join-Path (Get-Location) 'src')
+& $py -m unittest discover -s tests -p 'test_runner_*.py' -v
+& $py -m unittest discover -s tests -p 'test_adapter.py' -v
+& $py -m unittest discover -s tests -v
+```
 
-## Repository hygiene
+Record counts, failures/errors, skips, duration, interpreter and exit code. Test local mixed saturation independently of production adapter serialization. Seven distinct simultaneous mocked SaveKernel requests do not establish provider acceptance. Inspect built wheel contents, entry points and dependencies; verify both help invocations from outside the checkout. A wheel build is not a clean installation test. Installation and live public CPU/GPU smoke tests require separate authorization.
 
-- Keep reusable contract guidance in `docs/objective-v5.md`; create objective-specific manifests, configs, notebooks and outputs under `.kaggle-agent/objectives/` and its associated ignored state directories.
-- Keep test inputs in `tests/fixtures/` or generate them in isolated temporary directories. Tests must not depend on operational state or user-specific paths.
-- Preserve `.env`, account state, unresolved run records, active objective manifests and evidence needed for recovery. Do not run a blanket `git clean`, delete `.kaggle-agent/`, move an active config or rewrite public Git history.
-- Run the full offline suite in the canonical Windows environment, inspect `git diff --check` and `git status`, and report what changed. Do not start live capacity or publication tests solely for cleanup.
+## Backup, restore and orphan inspection
 
-## Clean-room acceptance test
-
-Open a fresh Codex session at the repository root, with only AGENTS.md, the linked docs and actual local state. Provide a natural-language request such as the README IRRA two-dataset example; do not give a long step-by-step command prompt.
-
-Before live execution, verify Codex independently resolves the source revision, two scientific conditions, correct attachment(s), environment/internet requirements, output contract, runtime and per-experiment budget estimates; creates a complete objective manifest and two independent configs; requests only missing material authorization. Do not submit without authorization. Prefer a planning-only rehearsal first; the actual 60-epoch research run may be expensive.
-
-After an explicitly authorized live task, the acceptance criteria are:
-
-- Two distinct variants and confirmed remote identities, with original protocol preserved and actual dataset/device evidence. Concurrent execution where resources permit, or honest queued/blocked state.
-- Phase 1 evidence for both required conditions; neither accepted nor queued alone counts. State can be resumed from a new session without duplicating either attempt.
-- Phase 2 evidence for both: successful final attempts, inspected logs, intended environment/resources and actual training outputs. If a correctable failure happens, correct the variant and rerun only the failed condition under the same cumulative budget. Do not inject a live failure or spend extra GPU solely to force one without authorization; use an offline regression if no real failure occurs.
-- Explicit budget accounting, unresolved blockers, and results for the full objective. No false success if any condition is incomplete.
-
-Document actual results and remaining limitations. A fresh-session planning rehearsal is not proof of live orchestration, and the documentation patch itself does not demonstrate execution, cancellation, or source-code recovery.
+1. Stop all CLI invocations using the installation and exclude other writers for the entire backup. Coordinate with every local caller. A copy of the database taken while senders or downloads are active is not a consistent backup.
+2. Copy the **entire** `%LOCALAPPDATA%\KaggleCLI-Runner` directory together, including marker, SQLite database and any journal/sidecar files, run directories, locks, source snapshots, metadata and default artifacts. Back up explicit external artifact destinations separately. Protect backup access; it may contain workload data. Record hashes outside the installation.
+3. Restore as one unit only under an explicit operator maintenance decision. Never mix snapshots and ledgers from different points in time. Preserve a copy of damaged state; do not delete the marker, rewrite a run or initialize a replacement ledger. Check identity, SQLite integrity/foreign keys and referenced snapshot hashes on a **copy** first. If restoration could be stale, keep all writers stopped, fence affected pools and reconcile against current provider evidence before admitting new work. Local restoration cannot undo a remote submission.
+4. A staged directory can outlive a crash before reservation. With all writers stopped and a consistent backup, compare its exact account/run UUID to the ledger. Quarantine only an unreferenced directory under verified, non-linked generated paths; never follow junctions. Do not remove a guard file to break a lock or remove evidence for a referenced run. If identity, backup age, or sender exclusion is uncertain, leave it alone. No orphan cleanup releases a ledger hold.

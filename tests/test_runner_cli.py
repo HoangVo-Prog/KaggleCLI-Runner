@@ -144,6 +144,33 @@ class RunnerCLI(unittest.TestCase):
         self.assertFalse(cached['partial'])
         self.assertEqual(cached['history_counts']['queued'], 1)
 
+    def test_report_ref_only_and_timestamp_provenance(self):
+        self.configure()
+        with patch.object(self.api, 'push', side_effect=lambda r, s: {
+                'phase': 'TRACKED', 'version': 2, 'ref': r['metadata']['id']}):
+            rid = self.submit('cpu')
+        report = self.call('report', '--cached', offline=True)
+        row = report['runs'][0]
+        self.assertEqual(row['run_id'], rid)
+        self.assertEqual(row['url'], 'https://www.kaggle.com/code/' + row['ref'])
+        self.assertIsNone(row['provider_url'])
+        self.assertEqual(row['observation_freshness'], 'never_observed')
+        self.assertEqual(row['attributed_at'], row['accepted_at'])
+        self.assertIsNone(row['provider_accepted_at'])
+        self.assertIsNone(row['duration_seconds'])
+        self.assertEqual(row['timing_provenance'], 'no_exact_execution_endpoints')
+        for key in ('queued', 'running', 'completed', 'failed_execution', 'not_sent',
+                    'reserved', 'dispatching', 'uncertain', 'operator_resolved', 'rejected'):
+            self.assertEqual(report['history_counts'][key], 0)
+        self.api.states[rid] = 'QUEUED'
+        self.call('refresh', rid)
+        row = self.call('status', rid, '--cached', offline=True)['run']
+        self.assertEqual(row['observation_freshness'], 'last_known')
+        self.api.states[rid] = RunnerError('REMOTE_SERVICE', 'unavailable', 7)
+        row = self.call('status', rid, expected=7)['run']
+        self.assertEqual(row['observation_freshness'], 'stale_after_read_error')
+        self.assertEqual(row['status'], 'QUEUED')
+
     def test_pause_and_resume_are_pool_scoped(self):
         self.configure()
         fence = self.call('recover', '--pause', 'gpu', '--reason', 'manual review', offline=True)['recovery']

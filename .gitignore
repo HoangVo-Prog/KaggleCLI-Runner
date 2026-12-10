@@ -1,10 +1,9 @@
 # Secrets and machine-local Kaggle state
 .env
 .env.*
-!.env.example
 kaggle.json
 /.kaggle-agent/
-# New objectives, experiment variants, runtime TOMLs and downloads belong here.
+# Preserve historical runtime data and keep downloaded workload outputs local.
 /outputs/
 /logs/
 

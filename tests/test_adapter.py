@@ -26,7 +26,7 @@ class AdapterTests(unittest.TestCase):
                          code_file='work.py', is_private=False, enable_gpu=False, enable_internet=True,
                          enable_tpu=False, dataset_sources=['a/b'], model_sources=['a/b/c/d/1'])
         self.run = dict(metadata=self.meta, compute='CPU', expected_slug='run-test', account_id='a')
-        (self.folder/'work.py').write_text('pass\n', encoding='utf-8')
+        (self.folder/'work.py').write_bytes(b'pass\n')  # exact bytes; no CRLF translation
         self.calls = []
         self.replies = [(200, {'active': True, 'username': self.owner.upper()})]
         env = patch.dict(os.environ, {'SystemRoot': os.environ.get('SystemRoot', r'C:\Windows'),
@@ -38,10 +38,12 @@ class AdapterTests(unittest.TestCase):
             self.calls.append((request, kwargs))
             self.assertFalse(kwargs['proxies'])
             self.assertEqual(adapter.max_retries.total, 0)
-            status, payload = self.replies.pop(0)
+            status, payload, *headers = self.replies.pop(0)
             response = requests.Response()
             response.url = request.url
             response.status_code = status
+            if headers:
+                response.headers.update(headers[0])
             response._content = json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
             response._content_consumed = True
             if status == 307:
@@ -50,6 +52,24 @@ class AdapterTests(unittest.TestCase):
         p = patch('requests.adapters.HTTPAdapter.send', send)
         p.start()
         self.addCleanup(p.stop)
+
+    def push_snapshot(self):
+        import hashlib
+        body = (self.folder/self.meta['code_file']).read_bytes()
+        return self.adapter.push({**self.run,'sha256':hashlib.sha256(body).hexdigest(),'_snapshot_bytes':body}, self.folder)
+
+    def test_transport_sends_verified_bytes_after_snapshot_mutation(self):
+        import hashlib
+        body = b'print(123)\r\n'
+        run = {**self.run, 'sha256':hashlib.sha256(body).hexdigest(), '_snapshot_bytes':body}
+        (self.folder/'work.py').write_bytes(b'print(999)')
+        self.replies.append((200, {'ref':self.ref, 'versionNumber':1}))
+        self.assertEqual(self.adapter.push(run,self.folder)['phase'],'TRACKED')
+        self.assertEqual(json.loads(self.calls[-1][0].body)['text'], body.decode())
+        run['_snapshot_bytes'] = b'different'
+        with self.assertRaises(RunnerError):
+            self.adapter.push(run,self.folder)
+        self.assertEqual(len(self.calls),2)
 
     def test_no_auth_on_import_across_processes(self):
         code = ("import sys; from kaggle_runner.kaggle import Adapter; "
@@ -90,7 +110,7 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
     def test_no_ambient_or_fallback(self):
         self.replies[0][1]['username'] = 'wrong'
         with self.assertRaisesRegex(RunnerError, 'Principal mismatch'):
-            self.adapter.push(self.run, self.folder)
+            self.push_snapshot()
         del os.environ['KAGGLE_API_TOKEN']
         with self.assertRaises(RunnerError):
             self.adapter.verify()
@@ -105,7 +125,7 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
         (self.folder/'work.ipynb').write_text(json.dumps(original))
         self.replies.append((200, dict(ref=self.ref, versionNumber=1, invalidDatasetSources=['private'], kernelId=42,
                                       url='https://www.kaggle.com/code/'+self.ref+'?signature=secret')))
-        result = self.adapter.push(self.run, self.folder)
+        result = self.push_snapshot()
         self.assertEqual((result['phase'], result['kernel_id'], result['mismatch']), ('TRACKED',42,True))
         self.assertNotIn('signature', str(result))
         self.assertNotIn('private', str(result))
@@ -127,8 +147,68 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
             self.adapter.verify()
             before = len(self.calls)
             self.replies.append((status, reply))
-            self.assertEqual(self.adapter.push(self.run, self.folder)['phase'], 'UNCERTAIN')
+            self.assertEqual(self.push_snapshot()['phase'], 'UNCERTAIN')
             self.assertEqual(len(self.calls), before + 1)
+
+    def test_durable_account_throttle_after_auth_429(self):
+        from kaggle_runner.operations import Engine
+        from kaggle_runner.store import Store
+        from uuid import uuid4
+        root = self.folder / 'ledger'
+        store = Store(root)
+        a = store.configure(self.owner)
+        b = {'account_id': str(uuid4()), 'username': 'other'}
+        with store._tx(True) as db:
+            db.execute('INSERT INTO accounts(account_id,username,canonical) VALUES(?,?,?)',
+                       (b['account_id'], 'other', 'other'))
+            db.executemany('INSERT INTO pools(account_id,compute,budget) VALUES(?,?,?)',
+                           [(b['account_id'], 'cpu', 5), (b['account_id'], 'gpu', 2)])
+        self.replies[:] = [(429, {}, {'Retry-After': 'Thu, 03 Dec 2026 00:00:00 GMT',
+                                      'Date': 'Tue, 01 Dec 2026 00:00:00 GMT'}),
+                           (200, {'active': True, 'username': 'other'})]
+        with patch('kaggle_runner.store.now', return_value='2026-12-01T00:00:00.000000Z'):
+            with self.assertRaisesRegex(RunnerError, 'Rate limit'):
+                Engine(store).verify(a)
+            Engine(store).verify(b)
+            store.record_rate_limit(a['account_id'], 30)  # A shorter concurrent reply cannot lift backoff.
+        reopened = Store(root)
+        with patch('kaggle_runner.store.now', return_value='2026-12-02T23:59:59.999999Z'):
+            eng = Engine(reopened)
+            for call in (eng.verify, eng.quota):
+                with self.assertRaisesRegex(RunnerError, 'provider backoff'):
+                    call(a)
+            report = reopened.report(a['account_id'])
+            self.assertTrue(report['provider_throttle']['active'])
+            self.assertFalse(report['cpu']['gated'] or report['gpu']['gated'])
+            self.assertEqual(report['total']['local_free'], 7)
+            self.assertIsNone(reopened.slots(b['account_id'])['provider_throttle'])
+            self.assertEqual(len(self.calls), 2)
+        with patch('kaggle_runner.store.now', return_value='2026-12-03T00:00:00.000000Z'):
+            self.replies.append((200, {'active': True, 'username': self.owner}))
+            eng.verify(a)
+            self.assertEqual(len(self.calls), 3)
+
+    def test_generic_and_capacity_backoff_on_wire(self):
+        from kaggle_runner.kaggle import _retry_seconds
+        for value, expected in [('0', 0), ('360000', 360000), ('-7', None), ('0.5', None), ('bad', None)]:
+            self.assertEqual(_retry_seconds({'Retry-After': value}), expected)
+        checks, delays = [], []
+        self.adapter.bind_provider_limits(lambda: checks.append(True), delays.append)
+        self.run.update(ref=self.ref, version=1)
+        self.replies.extend([(429, {}, {'Retry-After': 'broken'}),
+                             (429, {'message':'Maximum batch CPU session count of 5 reached.'}, {'Retry-After':'900'}),
+                             (429, {'ref':self.ref}, {'Retry-After':'900'}),
+                             (200, {'files':[{'fileName':'a','url':'https://storage.googleapis.com/b/a'}]}),
+                             (429, b'', {'Retry-After': '321'})])
+        with self.assertRaises(RunnerError):
+            self.adapter.status(self.run)
+        self.assertEqual(self.push_snapshot()['code'], 'CAPACITY_CPU')
+        self.assertEqual(self.push_snapshot()['phase'], 'UNCERTAIN')
+        with self.assertRaisesRegex(RunnerError, 'Rate limit'):
+            self.adapter.output(self.run, self.folder/'out')
+        self.assertEqual(delays, [60, 900, 321])
+        self.assertEqual(len(checks), len(self.calls))
+        self.assertFalse((self.folder/'out').exists())
 
     def test_classification(self):
         for resource in ('CPU','GPU'):
@@ -137,7 +217,7 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
             self.assertEqual((r['phase'], r['code']), ('REJECTED', 'CAPACITY_'+resource))
             self.assertEqual(_classify({'error':error,'versionNumber':2}, self.ref, resource)['phase'], 'UNCERTAIN')
         self.replies.append((429, {}))
-        self.assertEqual(self.adapter.push(self.run, self.folder)['code'], 'RATE_LIMIT')
+        self.assertEqual(self.push_snapshot()['code'], 'RATE_LIMIT')
 
     def test_exact_version_reads_and_output(self):
         self.run.update(ref=self.ref, version=3)
@@ -174,9 +254,29 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
         self.assertFalse((self.folder/'out').exists())
 
     def test_recovery_requires_unique_candidate_code_and_settings(self):
+        body = b'pass\n'
+        self.run.update(sha256=hashlib.sha256(body).hexdigest(), _snapshot_bytes=body)
+        (self.folder/'work.py').write_bytes(b'mutated staging copy is never compared\n')
+        with self.assertRaises(RunnerError):  # unverified bytes are refused before any read
+            self.adapter.reconcile({**self.run, '_snapshot_bytes': b'other'}, self.folder)
+        self.assertEqual(self.calls, [])
         remote = dict(currentVersionNumber=1, id=1, ref=self.ref, title='run-test', kernelType='script',
                       language='python', isPrivate=False, enableGpu=False, enableInternet=True, enableTpu=False,
-                      datasetDataSources=['a/b'], modelDataSources=['a/b/c/d/1'])
+                      datasetDataSources=['a/b'], modelDataSources=['a/b/c/d/1'],
+                      kernelDataSources=[], competitionDataSources=[])
+        # Absence of a repeated field equals an empty list only; a requested attachment must be read back.
+        for key, bad in [('kernelDataSources', None), ('datasetDataSources', 'absent'),
+                         ('competitionDataSources', {}), ('datasetDataSources', [1, 'a/b']),
+                         ('modelDataSources', ['a/b/c/d/2']), ('machineShape', 'NvidiaTeslaT4'),
+                         ('machineShape', False), ('currentVersionNumber', True), ('ref', 42)]:
+            candidate = dict(remote)
+            if bad == 'absent':
+                del candidate[key]
+            else:
+                candidate[key] = bad
+            self.replies.extend([(200, {'metadata':remote}), (200, {'metadata':candidate,
+                                 'blob':{'slug':'run-test','source':'pass\n'}})])
+            self.assertIsNone(self.adapter.reconcile(self.run, self.folder), key)
         self.replies.append((200, {'metadata':remote | {'currentVersionNumber':2}}))
         self.assertIsNone(self.adapter.reconcile(self.run, self.folder))
         for text in ('other\n', 'pass\n'):
@@ -184,3 +284,31 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
             result = self.adapter.reconcile(self.run, self.folder)
             self.assertEqual(result is not None, text == 'pass\n')
             self.assertEqual(json.loads(self.calls[-1][0].body)['versionLabel'], 'v1')
+
+    def test_recovery_accepts_live_getkernel_shapes(self):
+        """Shapes observed on 2026-12-10 for public runs: empty repeated fields omitted,
+        CPU machineShape "None", framework case normalized, timeout not readable."""
+        body = b'pass\n'
+        self.run.update(sha256=hashlib.sha256(body).hexdigest(), _snapshot_bytes=body, timeout_seconds=300)
+        live = dict(currentVersionNumber=1, id=150966692, ref=self.ref, title='run-test', kernelType='script',
+                    language='python', isPrivate=False, enableGpu=False, enableInternet=True, enableTpu=False,
+                    machineShape='None', datasetDataSources=['A/B'], modelDataSources=['a/b/C/d/1'])
+        self.replies.extend([(200, {'metadata':live}), (200, {'metadata':live, 'blob':{'slug':'run-test','source':'pass\n'}})])
+        result = self.adapter.reconcile(self.run, self.folder)
+        self.assertEqual((result['phase'], result['ref'], result['version'], result['kernel_id']),
+                         ('TRACKED', self.ref, 1, 150966692))
+        self.meta.update(dataset_sources=[], model_sources=[])
+        bare = {k: v for k, v in live.items() if k not in ('datasetDataSources', 'modelDataSources')}
+        self.replies.extend([(200, {'metadata':bare}), (200, {'metadata':bare, 'blob':{'slug':'run-test','source':'pass\n'}})])
+        self.assertIsNotNone(self.adapter.reconcile(self.run, self.folder))
+        self.meta.update(enable_gpu=True, machine_shape='NvidiaTeslaT4')  # GPU request: "None" is a mismatch
+        gpu = bare | {'enableGpu': True}
+        self.replies.extend([(200, {'metadata':gpu}), (200, {'metadata':gpu, 'blob':{'slug':'run-test','source':'pass\n'}})])
+        self.assertIsNone(self.adapter.reconcile(self.run, self.folder))
+
+    def test_save_receipt_path_form_ref(self):
+        r = _classify({'ref':'/code/'+self.ref, 'versionNumber':1, 'kernelId':7,
+                       'url':'https://www.kaggle.com/code/'+self.ref}, self.ref, 'CPU')
+        self.assertEqual((r['phase'], r['ref'], r['version'], r['kernel_id']), ('TRACKED', self.ref, 1, 7))
+        for ref in ('/code/other/slug', '/datasets/'+self.ref, 'code/'+self.ref+'/x'):
+            self.assertEqual(_classify({'ref':ref, 'versionNumber':1}, self.ref, 'CPU')['phase'], 'UNCERTAIN', ref)

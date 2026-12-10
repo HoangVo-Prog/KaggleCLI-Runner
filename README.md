@@ -1,68 +1,46 @@
 # KaggleCLI-Runner
 
-## Execution manager (`kgr`)
+`kgr` submits Python scripts and notebooks to Kaggle and tracks their exact versions in a local Windows ledger. It runs in the foreground. Closing the CLI does not cancel an accepted workload. No assistant, project configuration file, scheduler or background process is required.
 
-The account-aware execution manager uses a local SQLite ledger, not the older objective workflow. On Windows with Python 3.11 use the `kgr` entry point after installing the project, or set `$env:PYTHONPATH='src'` and invoke `python -m kaggle_runner`. `configure --owner USERNAME` creates the one-account ledger. `slots --cached`, `list` and `report --cached` work without Kaggle credentials; online operations require `KAGGLE_API_TOKEN` for the configured principal. Do not put credentials in source or on the command line.
+**Every submission requests `is_private = false` and `enable_internet = true`.** There is no private or offline submission mode. Only submit source and outputs you are authorized to publish. Public code can disclose attached data, environment details and logs. Runner does not scan your program for secrets.
 
-**Every submission publishes the source and requests internet access.** Only submit content intended for publication. No live workload is authorized by the offline tests. `submit FILE --compute cpu|gpu` accepts repeatable `--dataset owner/name`, `--model owner/name/framework/variation/version`, and optional `--key`. Ordinary unkeyed submits are new execution intents. Use `status`, `logs`, `output` and `recover` with the local run ID. See the [execution contract and limitations](KaggleCLI-Runner-Design.md).
+## Install and configure
 
-CPU (5) and GPU (2) admission are independent within an account. Their sum (7) is informative, not a shared admission pool or a guarantee of seven concurrent remote executions. Do not delete the ledger to free a slot. Back up the entire state root while CLI writers are stopped, not just the database. State is local to one Windows user and machine.
-
-## Historical objective workflow
-
-**V5 candidate:** for registered objectives, use [objective orchestration](docs/objective-v5.md). The legacy manual workflow and primitive reference below apply to unregistered work; the V5 contract supersedes their manual inventory and scheduling instructions. Verify the candidate on the canonical Windows environment before operational use.
-
-Windows-first execution toolkit for Codex CLI. Give Codex a notebook and research objective; Codex plans the experiments, generates configurations, uses the Runner to execute on Kaggle, and diagnoses and recovers technical failures until the two completion milestones are met or a genuine blocker remains. No separate scheduler or agent framework.
-
-## Quick start
-
-From the repository root in native Windows PowerShell:
+Use Python 3.11 or later on Windows. From a checkout, install into your chosen environment with `python -m pip install .`. Both `kgr --help` and `python -m kaggle_runner --help` describe the same interface. Configure one account once:
 
 ```powershell
-$py = 'D:\Miniconda\envs\python_311\python.exe'
-& $py -m pip install -e .
-& $py -m kaggle_agent.cli --help
+kgr configure --owner example
+kgr slots --cached
+kgr auth check
 ```
 
-Create `.env` from `.env.example` if it does not already exist. Set `KAGGLE_OWNER` and `KAGGLE_API_TOKEN` for the intended account. Never commit the real file. The tested client was Kaggle CLI 2.2.5; verify the installed client in the same environment. Check authentication and quota without submitting:
+Before `auth check` or other online commands, supply `KAGGLE_API_TOKEN` to the process using your normal secret-management method. Do not pass a token on the command line. The token principal must match the configured username. Runner does not load `.env`, `kaggle.json` or alternative identities. A token replacement for the same principal does not create a new ledger.
+
+## Submit and inspect
 
 ```powershell
-& $py -m kaggle_agent.cli account refresh
+kgr validate train.py --compute cpu
+kgr submit train.py --compute cpu --key baseline-01 --json
+kgr submit infer.ipynb --compute gpu --dataset example/images --dataset example/labels --model example/encoder/pytorch/base/3 --model example/head/pytorch/base/1
+kgr status --key baseline-01 --cached --json
+kgr list --limit 20
+kgr report --compute gpu --limit 5
 ```
 
-A partial account refresh can legitimately return exit 2 because account-wide session inventory is unavailable; inspect the JSON rather than treating this as an authentication failure.
+Validation parses but never executes the source locally. Only the source snapshot and generated metadata are staged; neighboring files are not uploaded. Dataset references are floating, model references include a version. The original SHA-256 identifies the input; the SDK request can normalize notebook cell sources and clear outputs. A repeated caller key with the same intent returns its existing outcome without another send. Unkeyed confirmed submissions are independent intents.
 
-## Give Codex a research objective
-
-Open a new Codex session in this repository. A normal request can be as short as:
-
-> Run the notebook at https://github.com/HoangVo-Prog/tbps/blob/main/irra/notebooks/kaggle_baseline.ipynb on CUHK-PEDES and ICFG-PEDES as two independent Kaggle experiments. Use T4x2, preserve the baseline protocol, and estimate the GPU budget before submission. Internet is authorized for the existing setup. Complete both phases and recover routine technical errors within the approved budget.
-
-Codex inspects the actual notebook and dependencies, resolves necessary resource/budget questions, creates local variants and configurations, and manages the executions. No user-written TOML is required. A request to estimate a budget is not authorization to spend it.
-
-- **Phase 1:** each required experiment has evidence that it actually started, not merely that a push was accepted.
-- **Phase 2:** all required experiments complete with inspected logs, correct environment/resources, verified outputs and no unresolved technical errors. A correctable failure requires correction and an authorized new attempt.
-
-The operator-confirmed planning capacity is five CPU plus two T4x2 sessions, subject to real availability. Queued GPU sessions may wait well beyond the remote execution timeout; automated cancellation remains unverified. Codex must not duplicate them.
-
-## Documentation map
-
-| File | Purpose |
-| --- | --- |
-| [AGENTS.md](AGENTS.md) | Binding mission, autonomy, safety and completion criteria for Codex |
-| [docs/workflow.md](docs/workflow.md) | End-to-end operational playbook, including a two-dataset notebook walkthrough |
-| [docs/cli-reference.md](docs/cli-reference.md) | Actual commands, config fields, state ownership and GPU budgeting |
-| [docs/kaggle-behavior.md](docs/kaggle-behavior.md) | Verified capacity, provisioning, cancellation and API limitations |
-| [docs/maintainer-checklist.md](docs/maintainer-checklist.md) | Outstanding implementation and clean-room acceptance checks; development only |
-
-New objectives and generated configurations live under `.kaggle-agent/objectives/` (ignored). The V5 contract documentation provides a generic manifest example; create objective-specific source snapshots, notebooks and configs under the ignored objective directory.
-
-## Offline tests
+Independent shells or scripts can call `submit` concurrently against **the same local installation**. SQLite reserves a CPU or GPU hold transactionally. Default limits are five CPU and two GPU; the total of seven is informational. T4×2 consumes one GPU hold. A queued or uncertain submission holds capacity but proves neither running hardware nor free provider capacity. A terminal `COMPLETE` or `ERROR` for the exact version releases the hold. Ordinary submission does not scan account history or require a quota lookup. `kgr slots --quota` records a GPU quota observation; while Kaggle reports GPU quota exhausted, GPU submissions are refused locally and CPU submissions continue (see [GPU quota](docs/cli-reference.md#gpu-quota)).
 
 ```powershell
-$py = 'D:\Miniconda\envs\python_311\python.exe'
-$env:PYTHONPATH = 'src'
-& $py -m unittest discover -s tests -v
+kgr status RUN_ID
+kgr refresh RUN_ID
+kgr logs RUN_ID --out .\run.log
+kgr output RUN_ID --out .\new-results
+kgr recover RUN_ID --json
 ```
 
-No live Kaggle submissions are needed for documentation or offline development. Do not infer that a capability is live-verified from a passing mocked test.
+Replace `RUN_ID` with the UUID returned by `submit`. Use new destinations for retrieved files. The ledger, immutable inputs and default artifacts live under `%LOCALAPPDATA%\KaggleCLI-Runner`; do not reset this directory to free a slot. A lost save response is not proof of refusal: inspect the original run rather than sending a replacement. `report --cached` and `list` work without credentials. The CLI has no remote cancellation or deletion command.
+
+For offline verification in the canonical Windows development environment, run `& 'D:\Miniconda\envs\python_311\python.exe' tools\offline_tests.py`. It tests a disposable checkout with fake providers and network denied, including Python subprocesses.
+
+See the [CLI reference](docs/cli-reference.md) for exits, report semantics and operator recovery; the [maintainer checklist](docs/maintainer-checklist.md) for offline testing and quiescent backup; and the [historical provider observations](docs/kaggle-behavior.md) for queue, capacity and version limitations. Seven overlapping local requests do not prove seven concurrent remote executions.

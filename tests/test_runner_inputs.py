@@ -19,7 +19,7 @@ class InputsTests(unittest.TestCase):
 
     def test_original_snapshot_and_canonical_identity(self):
         refs = ['b/data', 'a/data']
-        model = ['owner/model/framework/variation/3']
+        model = ['owner/encoder/pytorch/base/3', 'owner/head/pytorch/base/1']
         plan = prepare(self.path, 'cpu', refs, model, 60)
         self.assertEqual(plan['body'], self.body)
         self.assertEqual(plan['source_name'], 'train.py')

@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+import shutil
 import tempfile
 import time
 from uuid import UUID, uuid4
@@ -21,8 +23,27 @@ from uuid import UUID, uuid4
 from .errors import RunnerError
 
 
+def _no_links(path):
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RunnerError('STORAGE_INTEGRITY', 'Linked storage paths are not supported.', 10)
+
+
+@contextmanager
+def _storage_io():
+    try:
+        yield
+    except (OSError, UnicodeError) as exc:
+        raise RunnerError('STORAGE_INTEGRITY', 'Local storage is unavailable or invalid.', 10) from exc
+
+
 HOLD = "('RESERVED','DISPATCHING','UNCERTAIN','TRACKED')"
 MAX = {'cpu': 5, 'gpu': 2}
+QUOTA_FRESH_SECONDS = 300  # cached GPU quota observation age reported as fresh
 SCHEMA = f"""
 CREATE TABLE installation(id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, layout INTEGER NOT NULL);
 CREATE TABLE accounts(account_id TEXT PRIMARY KEY, username TEXT NOT NULL, canonical TEXT UNIQUE NOT NULL,
@@ -70,6 +91,13 @@ def utc(value):
         raise RunnerError('INVALID_TIME', 'Expected dated evidence with timezone.', 2) from None
 
 
+def _after_seconds(observed, seconds):
+    try:
+        return utc(datetime.fromisoformat(observed) + timedelta(seconds=seconds))
+    except OverflowError:
+        return '9999-12-31T23:59:59.999999Z'
+
+
 def uuid_text(value):
     try:
         if str(value) not in (str(UUID(str(value))), UUID(str(value)).hex):
@@ -80,11 +108,11 @@ def uuid_text(value):
 
 
 @contextmanager
-def filelock(path, wait=False):
+def filelock(path, wait=False, seconds=4):
     import msvcrt
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+b') as f:
-        end = time.monotonic() + (4 if wait else 0)
+        end = time.monotonic() + (seconds if wait else 0)
         while True:
             try:
                 f.seek(0)
@@ -158,11 +186,127 @@ class Store:
         db.execute('INSERT INTO events(account_id,compute,run_id,at,change,evidence) VALUES(?,?,?,?,?,?)',
                    (a,c,rid,now(),change,evidence))
 
+    @staticmethod
+    def _provider_throttle(db, account_id):
+        row = db.execute("SELECT at,evidence FROM events WHERE account_id=? AND run_id IS NULL "
+                         "AND change='PROVIDER_RATE_LIMIT' ORDER BY sequence DESC LIMIT 1", (account_id,)).fetchone()
+        if row:
+            return {'scope': 'account', 'account_id': account_id, 'code': 'RATE_LIMIT', 'observed_at': row['at'],
+                    'not_before': row['evidence'], 'active': now() < row['evidence']}
+
+    def _check_provider(self, db, account_id):
+        record = self._provider_throttle(db, account_id)
+        if record and record['active']:
+            raise RunnerError('RATE_LIMIT', 'Account provider backoff until ' + record['not_before'], 7)
+
+    def check_provider(self, account_id):
+        with self._tx() as db:
+            self._check_provider(db, account_id)
+
+    # GPU quota lifecycle. Observations reuse account-scoped events (no schema migration):
+    #   GPU_QUOTA_OBSERVED    provider GetAcceleratorQuotaStatistics values (JSON evidence)
+    #   GPU_QUOTA_READ_FAILED failed quota read (code); never changes availability
+    #   GPU_QUOTA_EXHAUSTED   SaveKernel refused a GPU run for quota (run-attributed)
+    # Availability changes only on provider evidence, never on local time alone.
+    _QUOTA_EVENTS = ('GPU_QUOTA_OBSERVED', 'GPU_QUOTA_READ_FAILED', 'GPU_QUOTA_EXHAUSTED')
+    _QUOTA_FIELDS = ('total_seconds', 'used_seconds', 'reserved_seconds', 'minimum_seconds', 'refresh_at')
+
+    @classmethod
+    def _gpu_quota(cls, db, account_id):
+        latest = {}
+        for change in cls._QUOTA_EVENTS:
+            latest[change] = db.execute('SELECT sequence,at,run_id,evidence FROM events WHERE account_id=? AND change=? '
+                                        'ORDER BY sequence DESC LIMIT 1', (account_id, change)).fetchone()
+        obs, fail, rej = (latest[c] for c in cls._QUOTA_EVENTS)
+        try:
+            values = json.loads(obs['evidence']) if obs else dict.fromkeys(cls._QUOTA_FIELDS)
+            if not isinstance(values, dict):
+                raise ValueError
+            values = {k: values.get(k) for k in cls._QUOTA_FIELDS}
+            failure = json.loads(fail['evidence']) if fail else None
+        except (TypeError, ValueError, RecursionError):
+            raise RunnerError('STORAGE_INTEGRITY', 'Invalid quota observation.', 10) from None
+        t = now()
+        total, used = values['total_seconds'], values['used_seconds']
+        remaining = max(0.0, total - used) if total is not None and used is not None else None
+        if rej and (not obs or rej['sequence'] > obs['sequence']):
+            availability, source = 'exhausted', 'SaveKernel'
+        elif obs:
+            source = 'GetAcceleratorQuotaStatistics'
+            availability = 'unknown' if remaining is None else 'exhausted' if remaining <= 0 else 'available'
+        else:
+            availability, source = 'unknown', None
+        age = (datetime.fromisoformat(t) - datetime.fromisoformat(obs['at'])).total_seconds() if obs else None
+        refresh_at = values['refresh_at']
+        refresh_due = bool(refresh_at and t >= refresh_at)
+        last_check = max(obs['at'] if obs else '', fail['at'] if fail else '')
+        return {'scope': 'account', 'account_id': account_id, 'category': 'gpu', 'source': source,
+                'availability': availability, **{k: values[k] for k in cls._QUOTA_FIELDS if k != 'refresh_at'},
+                'remaining_seconds': remaining, 'refresh_at': refresh_at, 'observed_at': obs['at'] if obs else None,
+                'age_seconds': age, 'fresh_for_seconds': QUOTA_FRESH_SECONDS,
+                'freshness': 'never_observed' if not obs else 'fresh' if age <= QUOTA_FRESH_SECONDS else 'stale',
+                'refresh_due': refresh_due,
+                # One automatic recheck per provider refresh boundary, only while exhausted.
+                'recheck_due': availability == 'exhausted' and refresh_due and last_check < refresh_at,
+                'last_read_error': ({'code': failure.get('code'), 'at': fail['at']}
+                                    if fail and (not obs or fail['sequence'] > obs['sequence']) else None),
+                'exhausted_by': {'run_id': rej['run_id'], 'at': rej['at']} if source == 'SaveKernel' else None,
+                'sequence': max((r['sequence'] for r in (obs, fail) if r), default=0)}
+
+    def gpu_quota(self, account_id):
+        with self._tx() as db:
+            return self._gpu_quota(db, account_id)
+
+    def _check_gpu_quota(self, db, account_id):
+        quota = self._gpu_quota(db, account_id)
+        if quota['availability'] == 'exhausted':
+            raise RunnerError('GPU_QUOTA_EXHAUSTED', 'Provider reported GPU quota exhausted (' + quota['source'] +
+                              '); refresh at ' + str(quota['refresh_at'] or 'unknown') +
+                              '. Run kgr slots --quota for a fresh provider observation.', 4)
+
+    def check_gpu_quota(self, account_id):
+        with self._tx() as db:
+            self._check_gpu_quota(db, account_id)
+
+    def record_quota(self, account_id, observed=None, error=None):
+        with self._tx(True) as db:
+            self._pool(db, account_id, 'gpu')
+            if error is not None:
+                self._event(db, account_id, 'GPU_QUOTA_READ_FAILED', evidence=json.dumps({'code': str(error)}))
+            else:
+                if not isinstance(observed, dict) or set(observed) != set(self._QUOTA_FIELDS):
+                    raise RunnerError('MALFORMED_QUOTA', 'Malformed quota observation.', 7)
+                self._event(db, account_id, 'GPU_QUOTA_OBSERVED', evidence=json.dumps(observed))
+            return self._gpu_quota(db, account_id)
+
+    @contextmanager
+    def quota_lock(self, account_id):
+        """Single-flight quota reads per account across processes."""
+        path = self.root / 'locks' / ('quota-' + uuid_text(account_id) + '.lock')
+        with _storage_io():
+            _no_links(path)
+        with filelock(path, wait=True, seconds=45):
+            yield
+
+    def record_rate_limit(self, account_id, seconds):
+        # Reuse account-only events; no schema migration, no CPU/GPU feedback. Serialize
+        # updates so concurrent shorter responses cannot shorten a longer restriction.
+        with self._tx(True) as db:
+            observed = now()
+            try:
+                until = utc(datetime.fromisoformat(observed) + timedelta(seconds=seconds))
+            except OverflowError:
+                until = '9999-12-31T23:59:59.999999Z'
+            previous = self._provider_throttle(db, account_id)
+            until = max(until, previous['not_before']) if previous else until
+            db.execute("INSERT INTO events(account_id,at,change,evidence) VALUES(?,?,'PROVIDER_RATE_LIMIT',?)",
+                       (account_id, observed, until))
+
     def configure(self, owner, cpu_limit=None, gpu_limit=None):
         if not isinstance(owner,str) or not re.fullmatch(r'[A-Za-z0-9_-]+', owner):
             raise RunnerError('INVALID_OWNER','Invalid Kaggle username.',2)
         with self._tx(True) as db:
-            row = db.execute('SELECT account_id,username,canonical FROM accounts LIMIT 1').fetchone()
+            row = db.execute('SELECT account_id,username,canonical FROM accounts ORDER BY rowid LIMIT 1').fetchone()
             if row and row['canonical'] != owner.lower():
                 raise RunnerError('ACCOUNT_CONFLICT','A different account is registered.',5)
             a = row['account_id'] if row else str(uuid4())
@@ -180,7 +324,9 @@ class Store:
 
     def account(self):
         with self._tx() as db:
-            row = db.execute('SELECT account_id,username FROM accounts LIMIT 1').fetchone()
+            # V1 exposes exactly the first configured production account. Any other
+            # account rows (synthetic scalability fixtures) are unreachable via the CLI.
+            row = db.execute('SELECT account_id,username FROM accounts ORDER BY rowid LIMIT 1').fetchone()
             if not row:
                 raise RunnerError('NOT_CONFIGURED','Configure an account first.',2)
             return dict(row)
@@ -188,33 +334,90 @@ class Store:
     def run_dir(self, account_id, run_id):
         return self.root / 'runs' / uuid_text(account_id) / uuid_text(run_id)
 
+    @contextmanager
     def sender_lock(self, account_id, run_id):
-        return filelock(self.run_dir(account_id,run_id) / 'dispatch.lock')
+        path = self.run_dir(account_id,run_id) / 'dispatch.lock'
+        with _storage_io():
+            _no_links(path)
+            with filelock(path):
+                yield
 
-    def put_snapshot(self, account_id, run_id, name, data):
-        """Publish bytes to a fresh generated work.py/work.ipynb; return Path and SHA256."""
-        if name not in ('work.py','work.ipynb'):
+    def create_run_dir(self, a, rid):
+        folder = self.run_dir(a, rid)
+        with _storage_io():
+            _no_links(folder)
+            folder.mkdir(parents=True, exist_ok=False)
+        return folder
+
+    def discard_unreserved(self, a, rid):
+        # Never discard evidence of a reservation with an unknown commit outcome.
+        with self._tx() as db:
+            if db.execute('SELECT 1 FROM runs WHERE run_id=?',(rid,)).fetchone():
+                return
+        folder = self.run_dir(a, rid)
+        with _storage_io():
+            _no_links(folder)
+            shutil.rmtree(folder)
+
+    def put_snapshot(self, a, rid, name, data):
+        if name not in ('work.py','work.ipynb','kernel-metadata.json'):
             raise RunnerError('INVALID_SOURCE','Invalid staged filename.',2)
-        path = self.run_dir(account_id,run_id) / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-            tmp = Path(f.name)
+        path = self.run_dir(a,rid) / 'package' / name
+        with _storage_io():
+            _no_links(path)
+            path.parent.mkdir(exist_ok=True)
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+                    tmp = Path(f.name)
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.rename(tmp,path)  # Native Windows: atomic, fails if destination exists.
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+        return path
+
+    def read_snapshot(self, run):
         try:
-            with tmp.open('wb') as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.rename(tmp,path)  # Windows rename never replaces an existing destination.
-            return path, hashlib.sha256(data).hexdigest()
-        finally:
-            tmp.unlink(missing_ok=True)
+            meta = run['metadata']
+            name = {'script':'work.py', 'notebook':'work.ipynb'}[run['kind']]
+            path = self.run_dir(run['account_id'],run['run_id']) / 'package' / name
+            manifest = path.with_name('kernel-metadata.json')
+            for item in (path, manifest):
+                _no_links(item)
+                if not item.is_file():
+                    raise ValueError
+            if str(path) != run['snapshot'] or not isinstance(meta,dict):
+                raise ValueError
+            body = path.read_bytes()
+            disk = json.loads(manifest.read_bytes())
+            # Canonical JSON comparison distinguishes booleans from numbers.
+            encode = lambda obj: json.dumps(obj,sort_keys=True,separators=(',',':'))
+            settings = {k:v for k,v in meta.items() if k not in ('id','title')}
+            identity = encode(dict(sha256=run['sha256'],settings=settings,timeout_seconds=run['timeout_seconds']))
+            if (hashlib.sha256(body).hexdigest() != run['sha256'] or encode(disk) != encode(meta)
+                    or meta['code_file'] != name or meta['title'] != run['expected_slug']
+                    or meta['id'] != run['username']+'/'+run['expected_slug']
+                    or hashlib.sha256(identity.encode()).hexdigest() != run['fingerprint']):
+                raise ValueError
+            return body
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            raise RunnerError('SNAPSHOT_CHANGED','Original source or manifest failed integrity checks.',10) from None
 
     @staticmethod
     def _decode(row):
         if row is None:
             return None
         row = dict(row)
-        return {**json.loads(row.pop('payload')), **row}
+        try:
+            payload = json.loads(row.pop('payload'))
+            if not isinstance(payload, dict) or not isinstance(payload.get('metadata'),dict):
+                raise ValueError
+            return {**payload, **row}
+        except (ValueError, TypeError, RecursionError):
+            raise RunnerError('STORAGE_INTEGRITY','Invalid run payload.',10) from None
 
     def _run(self, db, a, rid):
         row = self._decode(db.execute('SELECT * FROM runs WHERE account_id=? AND run_id=?',(a,rid)).fetchone())
@@ -257,6 +460,10 @@ class Store:
     def _slots(self,db,a):
         pools = {c:self._pool_slots(db,a,c) for c in MAX}
         pools['total'] = {k:sum(p[k] for p in pools.values()) for k in ('limit','occupied','reserved','held','local_free')}
+        pools['provider_throttle'] = self._provider_throttle(db, a)
+        quota = self._gpu_quota(db, a)
+        quota.pop('sequence')
+        pools['gpu_quota'] = quota  # cached provider evidence; independent of slot counts
         return pools
 
     def slots(self,account_id):
@@ -272,6 +479,9 @@ class Store:
                 if existing['fingerprint'] != fp:
                     raise RunnerError('KEY_CONFLICT','Key belongs to a different intent.',5)
                 return existing
+            self._check_provider(db, a)
+            if c == 'gpu':
+                self._check_gpu_quota(db, a)  # same transaction as the slot decision
             self._ambiguous(db,a,fp,rid)
             if p['paused']:
                 raise RunnerError('POOL_PAUSED','Pool is fenced.',5)
@@ -304,6 +514,7 @@ class Store:
             r = self._run(db,account_id,run_id); c = r['compute']; p = self._pool(db,account_id,c)
             if r['phase'] != 'RESERVED':
                 raise RunnerError('CLAIM_CONFLICT','Run cannot be dispatched again.',5)
+            self._check_provider(db, account_id)
             self._ambiguous(db,account_id,r['fingerprint'],run_id)
             if p['paused'] or r['generation'] != p['generation'] or (p['gated'] and p['trial'] != run_id):
                 raise RunnerError('POOL_BLOCKED','Pool changed before dispatch.',5)
@@ -325,8 +536,12 @@ class Store:
                 if (str(data.get('ref')).lower()!=expected.lower() or type(data.get('version')) is not int or data['version']<=0):
                     raise RunnerError('INVALID_RECEIPT','Acceptance requires exact ref and positive version.',6)
                 data['accepted_at']=t
-                if data.get('url'):
-                    data['url']='https://www.kaggle.com/code/'+expected
+                canonical = 'https://www.kaggle.com/code/' + expected
+                # The adapter validates the receipt URL and strips query strings. Never
+                # persist an arbitrary URL supplied by a transport or signed download.
+                supplied = data.get('url')
+                data['provider_url'] = supplied if supplied in (canonical, 'https://www.kaggle.com/' + expected) else None
+                data['url'] = canonical
             else:
                 for k in ('ref','url','version','kernel_id'):
                     data.pop(k,None)
@@ -341,11 +556,23 @@ class Store:
                 else:
                     retry = utc(datetime.fromisoformat(t)+timedelta(seconds=60)) if phase=='UNCERTAIN' else t
                     db.execute('UPDATE pools SET trial=NULL,retry_at=max(?,server_until) WHERE account_id=? AND compute=?',(retry,*poolargs))
-            return self._change(db,r,phase,**data)
+            if phase=='REJECTED' and c=='gpu' and code=='GPU_QUOTA':
+                # Provider-confirmed exhaustion from the send itself; gates GPU only.
+                self._event(db,a,'GPU_QUOTA_EXHAUSTED',rid=run_id)
+            settled = self._change(db,r,phase,**data)
+            if phase == 'TRACKED' and fields.get('observed_status') is not None:
+                return self._observe(db,settled,settled['revision'],fields['observed_status'])
+            return settled
 
-    def observe(self,account_id,run_id,revision,status,error=None):
+    def observe(self,account_id,run_id,revision,status,error=None,*,strict=False):
         with self._tx(True) as db:
-            r = self._run(db,account_id,run_id); c=r['compute']; t=now()
+            r = self._run(db,account_id,run_id)
+            if strict and revision != r['revision']:
+                raise RunnerError('STALE_REVISION','Observation no longer applies.',5)
+            return self._observe(db,r,revision,status,error)
+
+    def _observe(self,db,r,revision,status,error=None):
+            account_id,run_id,c,t = r['account_id'],r['run_id'],r['compute'],now()
             if revision!=r['revision']:
                 return r  # A delayed read must not mask a newer result or read error.
             if error is not None and r['phase'] in ('TRACKED','OPERATOR_RESOLVED','UNCERTAIN','DISPATCHING','RESERVED'):
@@ -384,6 +611,9 @@ class Store:
                 counts['matching_count']+=n; counts['accepted_ever']+=n*accepted; counts['mismatches']+=n*bool(mismatch)
             buckets = counts.pop('buckets')
             names = {'TRACKED':'accepted_active','COMPLETE':'completed','ERROR':'failed_execution'}
+            counts.update(dict.fromkeys(('accepted_active', 'queued', 'running', 'completed',
+                                         'failed_execution', 'rejected', 'uncertain', 'reserved',
+                                         'dispatching', 'not_sent', 'operator_resolved'), 0))
             for bucket, n in buckets.items():
                 counts[names.get(bucket,bucket.lower())]=n
             return {**slots,'runs':rows,'history_counts':counts,'matching_count':counts['matching_count'],
@@ -423,8 +653,11 @@ class Store:
             if (r['revision']!=revision or r['phase'] not in ('TRACKED','UNCERTAIN','DISPATCHING') or
                 not r.get('read_error') or (r.get('status') in ('RUNNING','QUEUED','NEW_SCRIPT') and not p['paused']) or
                 (disposition == 'pool-drained' and (not p['paused'] or db.execute(
-                    "SELECT 1 FROM runs WHERE account_id=? AND compute=? AND phase IN ('RESERVED','DISPATCHING') LIMIT 1",
-                    (account_id,r['compute'])).fetchone())) or
+                    "SELECT 1 FROM runs WHERE account_id=? AND compute=? AND (phase IN ('RESERVED','DISPATCHING') OR "
+                    "(phase='TRACKED' AND (json_extract(payload,'$.read_error') IS NULL OR "
+                    "coalesce(json_extract(payload,'$.read_error_at'),'') <= ? OR "
+                    "coalesce(json_extract(payload,'$.observed_at'),'') >= ?))) LIMIT 1",
+                    (account_id,r['compute'],p['paused'],dated)).fetchone())) or
                 disposition not in ('ended-in-ui','not-submitted','pool-drained') or
                 (disposition=='not-submitted' and r.get('accepted_at')) or
                 dated <= max(p['paused'] or '',r.get('observed_at') or '',r['created_at']) or dated>now() or
@@ -454,13 +687,22 @@ class Store:
         self.resume(account_id,compute,stamp,evidence+' '+reason)
         return {'resumed':True}
 
-    def record_artifact(self,account_id,run_id,revision,kind,path,manifest):
+    def record_artifact(self,account_id,run_id,kind,path,manifest):
         """Record completed exact-version local retrieval; never store transport URLs."""
         if not path or kind not in ('logs','output') or not Path(path).exists():
             raise RunnerError('INVALID_ARTIFACT','Expected a completed local artifact.',2)
         with self._tx(True) as db:
             r=self._run(db,account_id,run_id)
-            if (revision is not None and r['revision']!=revision) or not r['version']:
-                raise RunnerError('STALE_REVISION','Artifact no longer applies.',5)
-            artifacts=dict(r.get('artifacts',{})); artifacts[kind]={'path':str(Path(path).absolute()),'manifest':manifest}
+            if (not r.get('ref') or type(manifest.get('version')) is not int or not r.get('version')
+                    or (r['ref'],r['version']) != (manifest.get('ref'),manifest['version'])):
+                raise RunnerError('ARTIFACT_IDENTITY_MISMATCH','Artifact no longer applies.',5)
+            # Refreshing status cannot invalidate an exact-version download. Merge
+            # against the current revision inside this write transaction, not the
+            # stale pre-download row. Re-registering an identical manifest is safe.
+            artifacts=dict(r.get('artifacts',{})); entry={'path':str(Path(path).absolute()),'manifest':manifest}
+            if artifacts.get(kind)==entry:
+                return r
+            if kind in artifacts:
+                self._event(db,account_id,'PREVIOUS_ARTIFACT',r['compute'],run_id,json.dumps(artifacts[kind]))
+            artifacts[kind]=entry
             return self._change(db,r,r['phase'],artifacts=artifacts)

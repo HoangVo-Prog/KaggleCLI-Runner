@@ -73,6 +73,43 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.store.slots(self.aid)['cpu']['local_free'],5)
         self.assertEqual(len(self.remote.calls),1)
 
+    def test_corrupt_manifest_before_claim_is_not_sent(self):
+        from unittest.mock import patch
+        reserve = self.store.reserve
+        def corrupt(*args):
+            row = reserve(*args)
+            Path(row['snapshot']).with_name('kernel-metadata.json').write_bytes(b'{')
+            return row
+        with patch.object(self.store,'reserve',side_effect=corrupt), self.assertRaises(RunnerError) as error:
+            self.engine.submit(self.account,self.prepared,'corrupt')
+        self.assertEqual((error.exception.code,error.exception.exit_code),('SNAPSHOT_CHANGED',10))
+        self.assertEqual(self.store.by_key(self.aid,'corrupt')['phase'],'NOT_SENT')
+        self.assertFalse(self.remote.calls)
+
+    def test_missing_package_after_send_requires_audited_resolution(self):
+        import shutil
+        from kaggle_runner.store import now
+        self.remote.lost = True
+        run = self.engine.submit(self.account,self.prepared)
+        shutil.rmtree(Path(run['snapshot']).parent.parent)
+        issues = self.engine.refresh(self.account,run_id=run['run_id'])
+        self.assertEqual(issues[0]['code'],'SNAPSHOT_CHANGED')
+        self.assertEqual(self.store.slots(self.aid)['cpu']['held'],1)
+        current = self.engine.recover(self.account,run,'ended-in-ui','exact support record','reviewed original run',now())
+        self.assertEqual(current['phase'],'OPERATOR_RESOLVED')
+        self.assertEqual(len(self.remote.calls),1)
+
+    def test_old_failed_read_does_not_update_new_revision(self):
+        self.remote.lost = True
+        run = self.engine.submit(self.account,self.prepared)
+        def reconcile(current, folder):
+            self.store.observe(self.aid,run['run_id'],current['revision'],None,error='NEWER_OBSERVATION')
+            raise RunnerError('OLD_READ','Delayed failure.',7)
+        self.remote.reconcile = reconcile
+        issues = self.engine.refresh(self.account,run_id=run['run_id'])
+        self.assertNotIn('revision',issues[0])
+        self.assertEqual(self.store.get(run['run_id'])['read_error'],'NEWER_OBSERVATION')
+
     def test_identical_accepted_intents_and_read_failure(self):
         first = self.engine.submit(self.account,self.prepared)
         second = self.engine.submit(self.account,self.prepared)
