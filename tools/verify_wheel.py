@@ -24,7 +24,8 @@ def main():
         # Include all source packages to actually test the configured package discovery.
         shutil.copytree(ROOT / 'src', project / 'src', ignore=shutil.ignore_patterns('__pycache__', '*.egg-info'))
         env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'COMSPEC') if k in os.environ}
-        env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, APPDATA=tmp, TEMP=tmp, TMP=tmp,
+        env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, APPDATA=tmp,
+                   XDG_DATA_HOME=tmp, XDG_STATE_HOME=tmp, TEMP=tmp, TMP=tmp,
                    PATH=str(Path(sys.executable).parent), PYTHONNOUSERSITE='1', PIP_NO_INDEX='1')
         bootstrap = ('import sys; sys.addaudithook(lambda event,args: '
                      '(_ for _ in ()).throw(RuntimeError("offline")) if event.startswith("socket.") else None); ')

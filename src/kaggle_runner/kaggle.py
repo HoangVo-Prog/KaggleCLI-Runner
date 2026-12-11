@@ -228,7 +228,7 @@ def _no_links(path):
             s = part.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
             raise _error('UNSAFE_PATH')
 
 
@@ -267,7 +267,10 @@ def save_log(destination, text):
             with stage.open('xb') as stream:
                 stream.write(data)
             _no_links(path)
-            stage.rename(path)  # Windows: atomic publication, no replacement
+            if os.name == 'nt':
+                stage.rename(path)  # Windows: atomic publication, no replacement
+            else:
+                os.link(stage, path)  # POSIX: atomic publication, fails if destination exists
         return {'path': str(path), 'available': True, 'empty': not text,
                 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
     except FileExistsError:
@@ -522,7 +525,11 @@ class Adapter:
                         raise _error('MALFORMED_PAGINATION')
                     tokens.add(token)
                 _no_links(dest)
-                stage.rename(dest)  # Windows rename fails if destination already exists
+                if os.name != 'nt' and dest.exists():
+                    raise _error('FRESH_DESTINATION_REQUIRED')
+                stage.rename(dest)
+        except FileExistsError:
+            raise _error('FRESH_DESTINATION_REQUIRED') from None
         except RunnerError:
             raise
         except Exception:

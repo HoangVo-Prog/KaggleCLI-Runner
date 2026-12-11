@@ -207,7 +207,6 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual(self.store.by_key(self.aid, 'bad')['phase'], 'NOT_SENT')
                 self.assertEqual(self.store.slots(self.aid)['cpu']['held'], 0)
 
-    @unittest.skipUnless(os.name == 'nt', 'native Windows byte-lock acceptance')
     def test_process_death_across_dispatch_checkpoints(self):
         for window, before, after, count in [('reserve','RESERVED','NOT_SENT',0), ('claim','DISPATCHING','UNCERTAIN',0),
                                              ('push','DISPATCHING','UNCERTAIN',1), ('settle','TRACKED','TRACKED',1)]:
@@ -216,7 +215,8 @@ class TransferTests(unittest.TestCase):
                 self.setup_ledger(root)
                 env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'PATH') if k in os.environ}
                 env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1]/'src'), TEMP=temp, TMP=temp,
-                           LOCALAPPDATA=temp, USERPROFILE=temp, HOME=temp, PYTHONDONTWRITEBYTECODE='1')
+                           LOCALAPPDATA=temp, USERPROFILE=temp, HOME=temp, XDG_DATA_HOME=temp,
+                           PYTHONDONTWRITEBYTECODE='1')
                 def launch(mode):
                     return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), temp, mode], cwd=temp, env=env)
                 def wait_marker(name, child):

@@ -9,7 +9,8 @@ from pathlib import Path
 def install():
     guard = Path(__file__).resolve().parent
     private = guard.parent
-    defaults = {k: str(private / 'home') for k in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'KAGGLE_CONFIG_DIR')}
+    defaults = {k: str(private / 'home') for k in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+                                                  'XDG_DATA_HOME', 'XDG_STATE_HOME', 'KAGGLE_CONFIG_DIR')}
     defaults.update(TMP=str(private / 'tmp'), TEMP=str(private / 'tmp'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
     if (guard / 'standalone').exists():
         class StandaloneImports:

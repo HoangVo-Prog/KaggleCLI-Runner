@@ -27,9 +27,9 @@ class TransportConcurrency(unittest.TestCase):
         self.addCleanup(self.stop)
         self.env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR') if k in os.environ}
         self.env.update(HOME=temp.name, USERPROFILE=temp.name, LOCALAPPDATA=temp.name, APPDATA=temp.name,
-                        TMP=temp.name, TEMP=temp.name, PYTHONNOUSERSITE='1', PYTHONIOENCODING='utf-8',
-                        PYTHONPATH=str(DRIVER.parents[1] / 'src'), KAGGLE_API_TOKEN='synthetic-transport',
-                        KAGGLE_USERNAME='wrong-ambient-principal')
+                        XDG_DATA_HOME=temp.name, TMP=temp.name, TEMP=temp.name, PYTHONNOUSERSITE='1',
+                        PYTHONIOENCODING='utf-8', PYTHONPATH=str(DRIVER.parents[1] / 'src'),
+                        KAGGLE_API_TOKEN='synthetic-transport', KAGGLE_USERNAME='wrong-ambient-principal')
         self.result(self.start('configure', '--owner', 'example'))
 
     def stop(self):
@@ -83,7 +83,8 @@ class TransportConcurrency(unittest.TestCase):
         pending = self.check_views(5, 2, True)
         # An EXCLUSIVE transaction would fail with *either* a reader or writer
         # left open across the simulated network call (default rollback journal).
-        with closing(sqlite3.connect(self.root/'KaggleCLI-Runner'/'ledger.sqlite3', timeout=1)) as db:
+        ledger_dir = 'KaggleCLI-Runner' if os.name == 'nt' else 'kaggle-cli-runner'
+        with closing(sqlite3.connect(self.root / ledger_dir / 'ledger.sqlite3', timeout=1)) as db:
             db.execute('BEGIN EXCLUSIVE')
             db.rollback()
         overflow = [self.submit(i, pool) for i, pool in [(7, 'cpu'), (8, 'gpu')]]

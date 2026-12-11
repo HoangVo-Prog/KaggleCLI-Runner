@@ -3,12 +3,13 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from kaggle_runner.cli import main
+from kaggle_runner.cli import default_root, main
 from kaggle_runner.errors import RunnerError
 
 
@@ -198,3 +199,21 @@ class RunnerCLI(unittest.TestCase):
             self.assertEqual(main(['report', '--cached'], root=self.root), 0)
         for text in ('CPU 0/5 occupied', 'GPU 0/2 occupied', 'TOTAL 0/7 occupied', 'Cached ledger'):
             self.assertIn(text, out.getvalue())
+
+    def test_default_root_windows_and_posix(self):
+        abs_dir = str(self.root.parent)
+        rel_dir = 'relative-dir'
+        with patch.dict(os.environ, {'LOCALAPPDATA': abs_dir}, clear=True):
+            self.assertEqual(default_root('nt'), Path(abs_dir) / 'KaggleCLI-Runner')
+        for bad in ({}, {'LOCALAPPDATA': ''}, {'LOCALAPPDATA': rel_dir}):
+            with patch.dict(os.environ, bad, clear=True), self.assertRaises(RunnerError) as ctx:
+                default_root('nt')
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ('STORAGE_ROOT', 10))
+        with patch.dict(os.environ, {'XDG_DATA_HOME': abs_dir, 'HOME': rel_dir}, clear=True):
+            self.assertEqual(default_root('posix'), Path(abs_dir) / 'kaggle-cli-runner')
+        with patch.dict(os.environ, {'XDG_DATA_HOME': '', 'HOME': abs_dir}, clear=True):
+            self.assertEqual(default_root('posix'), Path(abs_dir) / '.local' / 'share' / 'kaggle-cli-runner')
+        for bad in ({}, {'XDG_DATA_HOME': rel_dir, 'HOME': abs_dir}, {'HOME': rel_dir}):
+            with patch.dict(os.environ, bad, clear=True), self.assertRaises(RunnerError) as ctx:
+                default_root('posix')
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ('STORAGE_ROOT', 10))

@@ -35,8 +35,9 @@ def main():
     parser.add_argument('--baseline', action='store_true', help='historical comparison only: git archive HEAD (pre-removal commit)')
     parser.add_argument('--pattern', help='optional unittest discovery filter for current working sources')
     args = parser.parse_args()
-    if os.name != 'nt' or Path(sys.executable).resolve() != PYTHON or sys.version_info[:2] != (3, 11):
-        parser.error(f'Run with {PYTHON} on native Windows')
+    if sys.version_info < (3, 11):
+        parser.error('Requires Python 3.11 or later')
+    python = Path(sys.executable).resolve()
     with tempfile.TemporaryDirectory(prefix='kgr-offline-') as directory:
         tmp = Path(directory)
         root, guard, home = tmp/'repo', tmp/'guard', tmp/'home'
@@ -46,18 +47,25 @@ def main():
         shutil.copyfile(Path(__file__).with_name('offline_guard.py'), guard / 'sitecustomize.py')
         if not args.baseline:
             (guard/'standalone').touch()
-        system = os.environ['SystemRoot']
-        env = dict(SystemRoot=system, WINDIR=system, PATH=os.pathsep.join(map(str,(PYTHON.parent, PYTHON.parent/'Library/bin', Path(system)/'System32'))),
-                   HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home), APPDATA=str(home),
+        env = dict(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home), APPDATA=str(home),
+                   XDG_DATA_HOME=str(home), XDG_STATE_HOME=str(home),
                    KAGGLE_CONFIG_DIR=str(home/'kaggle'), TEMP=str(tmp/'tmp'), TMP=str(tmp/'tmp'),
-                   PYTHONPATH=os.pathsep.join(map(str,(guard, root/'src'))), PYTHONUTF8='1',
+                   PYTHONPATH=os.pathsep.join(map(str, (guard, root/'src'))), PYTHONUTF8='1',
                    PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+        if os.name == 'nt':
+            system = os.environ['SystemRoot']
+            env.update(SystemRoot=system, WINDIR=system,
+                       PATH=os.pathsep.join(map(str, (python.parent, python.parent/'Library/bin', Path(system)/'System32'))))
+            child_env = "{'SystemRoot':os.environ['SystemRoot'],'PYTHONPATH':''}"
+        else:
+            env['PATH'] = os.pathsep.join((str(python.parent), '/usr/bin', '/bin'))
+            child_env = "{'PYTHONPATH':''}"
         check = "import socket;\ntry: socket.socket()\nexcept PermissionError: pass\nelse: raise SystemExit(122)"
-        probe = f"import os,sys,subprocess; exec({check!r}); subprocess.run([sys.executable,'-c',{check!r}],env={{'SystemRoot':os.environ['SystemRoot'],'PYTHONPATH':''}},check=True)"
-        subprocess.run([str(PYTHON), '-c', probe], cwd=root, env=env, check=True)
+        probe = f"import os,sys,subprocess; exec({check!r}); subprocess.run([sys.executable,'-c',{check!r}],env={child_env},check=True)"
+        subprocess.run([str(python), '-c', probe], cwd=root, env=env, check=True)
         failed = False
         for pattern in (('test_runner_*.py', 'test_adapter.py', None) if args.baseline else (args.pattern,)):
-            cmd = [str(PYTHON), '-m', 'unittest', 'discover', '-s', 'tests']
+            cmd = [str(python), '-m', 'unittest', 'discover', '-s', 'tests']
             if pattern:
                 cmd += ['-p', pattern]
             cmd += ['-v']

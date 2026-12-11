@@ -15,18 +15,27 @@ from . import inputs
 
 
 def operator_identity():
-    """Windows-safe operator attribution; getpass.getuser() imports pwd if env is sparse."""
+    """Cross-platform operator attribution; avoid importing pwd on Windows."""
     for name in ('USERNAME', 'USER', 'LOGNAME'):
         if os.environ.get(name, '').strip():
             return os.environ[name].strip()
-    try:
-        import ctypes
-        size = ctypes.c_ulong(257)
-        buffer = ctypes.create_unicode_buffer(size.value)
-        if ctypes.windll.advapi32.GetUserNameW(buffer, ctypes.byref(size)) and buffer.value:
-            return buffer.value
-    except (AttributeError, OSError):
-        pass
+    if os.name == 'nt':
+        try:
+            import ctypes
+            size = ctypes.c_ulong(257)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if ctypes.windll.advapi32.GetUserNameW(buffer, ctypes.byref(size)) and buffer.value:
+                return buffer.value
+        except (AttributeError, OSError):
+            pass
+    else:
+        try:
+            import pwd
+            name = pwd.getpwuid(os.getuid()).pw_name
+            if name and name.strip():
+                return name.strip()
+        except (ImportError, KeyError, AttributeError, OSError):
+            pass
     raise RunnerError('OPERATOR_UNKNOWN', 'Cannot attribute operator identity for recovery evidence.', 2)
 
 

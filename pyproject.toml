@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kaggle-cli-runner"
-version = "1.0.0"
-description = "Windows-first CLI for submitting and tracking Kaggle scripts and notebooks."
+version = "1.1.0"
+description = "Cross-platform (Windows & Linux) CLI for submitting and tracking Kaggle scripts and notebooks."
 requires-python = ">=3.11"
 readme = "README.md"
 dependencies = ["kagglesdk==0.1.38", "requests>=2.32.5,<3"]

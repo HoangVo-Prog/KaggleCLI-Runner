@@ -132,6 +132,24 @@ def submission_result(run):
     raise RunnerError(code, 'See the recorded submission outcome.', exit_code, run_id=run['run_id'])
 
 
+def default_root(platform_name=None):
+    is_windows = (os.name if platform_name is None else platform_name) == 'nt'
+    if is_windows:
+        local = os.environ.get('LOCALAPPDATA')
+        if not local or not Path(local).is_absolute():
+            raise RunnerError('STORAGE_ROOT', 'LOCALAPPDATA must identify an absolute installation directory.', 10)
+        return Path(local) / 'KaggleCLI-Runner'
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        if not Path(xdg).is_absolute():
+            raise RunnerError('STORAGE_ROOT', 'XDG_DATA_HOME must identify an absolute installation directory.', 10)
+        return Path(xdg) / 'kaggle-cli-runner'
+    home = os.environ.get('HOME')
+    if not home or not Path(home).is_absolute():
+        raise RunnerError('STORAGE_ROOT', 'XDG_DATA_HOME or HOME must identify an absolute installation directory.', 10)
+    return Path(home) / '.local' / 'share' / 'kaggle-cli-runner'
+
+
 def handle(args, root, adapter_factory, result):
     op = args.op
     if op in ('validate', 'submit'):
@@ -142,10 +160,7 @@ def handle(args, root, adapter_factory, result):
             return
     from .store import Store
     if root is None:
-        local = os.environ.get('LOCALAPPDATA')
-        if not local or not Path(local).is_absolute():
-            raise RunnerError('STORAGE_ROOT', 'LOCALAPPDATA must identify an absolute installation directory.', 10)
-        root = Path(local) / 'KaggleCLI-Runner'
+        root = default_root()
     store = Store(root)
     if op == 'configure':
         account = store.configure(args.owner, args.cpu_limit, args.gpu_limit)

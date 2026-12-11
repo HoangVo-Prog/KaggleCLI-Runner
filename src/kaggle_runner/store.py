@@ -29,7 +29,7 @@ def _no_links(path):
             info = part.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
             raise RunnerError('STORAGE_INTEGRITY', 'Linked storage paths are not supported.', 10)
 
 
@@ -109,24 +109,39 @@ def uuid_text(value):
 
 @contextmanager
 def filelock(path, wait=False, seconds=4):
-    import msvcrt
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+b') as f:
         end = time.monotonic() + (seconds if wait else 0)
-        while True:
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        raise RunnerError('BUSY', 'Another local operation holds this lock.', 5) from None
+                    time.sleep(.025)
             try:
+                yield
+            finally:
                 f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                break
-            except OSError:
-                if time.monotonic() >= end:
-                    raise RunnerError('BUSY', 'Another local operation holds this lock.', 5) from None
-                time.sleep(.025)
-        try:
-            yield
-        finally:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, OSError):
+                    if time.monotonic() >= end:
+                        raise RunnerError('BUSY', 'Another local operation holds this lock.', 5) from None
+                    time.sleep(.025)
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 class Store:
@@ -394,7 +409,10 @@ class Store:
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                os.rename(tmp,path)  # Native Windows: atomic, fails if destination exists.
+                if os.name == 'nt':
+                    os.rename(tmp, path)  # Native Windows: atomic, fails if destination exists.
+                else:
+                    os.link(tmp, path)  # POSIX: atomic, fails with FileExistsError if destination exists.
             finally:
                 if tmp is not None:
                     tmp.unlink(missing_ok=True)
