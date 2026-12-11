@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 from uuid import uuid4
@@ -124,7 +126,8 @@ class Engine:
         return self.store.settle(account['account_id'], run['run_id'], phase, revision=run['revision'], **fields)
 
     def submit_routed(self, prepared, *, key=None, account_ref=None, tag=None, strategy='balanced',
-                      failover=True, submitted_by=None):
+                      failover=True, submitted_by=None, _intent_group_id=None, _start_attempt=1,
+                      _routing_mode=None, _preloaded_adapters=None):
         """Select an eligible account with a free slot, reserve, dispatch, and safely fail over on definite rejections."""
         if key is not None:
             if not isinstance(key, str) or not key.strip() or len(key) > 200:
@@ -158,7 +161,7 @@ class Engine:
             if all(q['availability'] == 'exhausted' and not q['recheck_due'] for q in quotas):
                 self.store.check_gpu_quota(candidates[0]['account_id'])
 
-        adapters = {}
+        adapters = dict(_preloaded_adapters or {})
         excluded = []
         failed_over_from = []
 
@@ -189,12 +192,12 @@ class Engine:
                 failed_over_from.append({'account_id': aid, 'account_alias': acc['alias'], 'reason_code': exc.code})
                 excluded.append(aid)
 
-        intent_group_id = str(uuid4())
+        intent_group_id = _intent_group_id or str(uuid4())
         rechecked = False
-        attempt = 0
+        attempt = max(0, int(_start_attempt) - 1)
         last_account = None
         last_run = None
-        routing_mode = 'pinned' if account_ref is not None else 'auto'
+        routing_mode = _routing_mode or ('pinned' if account_ref is not None else 'auto')
 
         while True:
             rid = str(uuid4())
@@ -698,3 +701,226 @@ class Engine:
         return self.store.operator_resolve(aid, rid, current['revision'], disposition=disposition,
                                            evidence_at=evidence_at, evidence=evidence, reason=reason,
                                            operator=operator_identity())
+
+    def cancel(self, account, run_id, *, reason='operator cancel', _adapter=None):
+        """Cancel an active tracked run on Kaggle (via DeleteKernel) and release its local slot."""
+        run = self.store.get(run_id)
+        self._owner(account, run)
+        if run['phase'] == 'FINISHED' and run.get('status') == 'CANCELLED':
+            return run
+        if run['phase'] != 'TRACKED':
+            raise RunnerError('CANNOT_CANCEL', 'Only active tracked runs can be cancelled.', 5, run_id=run_id)
+        adapter = _adapter or self._adapter(account)
+        adapter.delete(run)
+        return self.store.mark_cancelled(account['account_id'], run_id, run['revision'], reason=reason, method='delete_kernel')
+
+    @staticmethod
+    def _derived_retry_key(orig_key, next_attempt):
+        if orig_key is None:
+            return None
+        base = re.sub(r'#retry-\d+$', '', orig_key)
+        suffix = f'#retry-{next_attempt}'
+        return base[:max(0, 200 - len(suffix))] + suffix
+
+    def resubmit_on_same_slot(self, account, run, *, reason='queue timeout resubmit', key=None,
+                              routing_mode='queue_retry', _adapter=None):
+        """Cancel (if still tracked) and resubmit an identical workload pinned to the exact same account slot."""
+        aid = account['account_id']
+        self._owner(account, run)
+        adapter = _adapter or self._adapter(account)
+        if run['phase'] == 'TRACKED':
+            run = self.cancel(account, run['run_id'], reason=reason, _adapter=adapter)
+        body = self.store.read_snapshot(run)
+        meta = run.get('metadata') or {}
+        prepared = {
+            'body': body,
+            'source_name': run['source_name'],
+            'kind': run['kind'],
+            'compute': run['compute'],
+            'datasets': list(meta.get('dataset_sources', [])),
+            'models': list(meta.get('model_sources', [])),
+            'timeout_seconds': run.get('timeout_seconds'),
+            'sha256': run['sha256'],
+            'fingerprint': run['fingerprint'],
+        }
+        next_attempt = (run.get('attempt_index') or 1) + 1
+        intent_group = run.get('intent_group_id') or run['run_id']
+        new_key = key if key is not None else self._derived_retry_key(run.get('key'), next_attempt)
+        winner, new_run, _ = self.submit_routed(
+            prepared,
+            key=new_key,
+            account_ref=aid,
+            failover=False,
+            submitted_by=run.get('submitted_by'),
+            _intent_group_id=intent_group,
+            _start_attempt=next_attempt,
+            _routing_mode=routing_mode,
+            _preloaded_adapters={aid: adapter},
+        )
+        event_name = 'QUEUE_TIMEOUT_RESUBMIT' if routing_mode == 'queue_retry' else 'RESUBMITTED'
+        self.store.record_routing_event(
+            aid,
+            event_name,
+            run['compute'],
+            new_run['run_id'],
+            {'cancelled_run_id': run['run_id'], 'new_run_id': new_run['run_id'],
+             'attempt_index': next_attempt, 'reason': reason},
+        )
+        return winner, new_run
+
+    @staticmethod
+    def _parse_utc(value):
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def enforce_queue_timeouts(self, accounts, *, max_queue_seconds=300, max_retries=2,
+                               run_id=None, resubmit=True, now_fn=None):
+        """Refresh runs, cancel QUEUED runs exceeding max_queue_seconds, and optionally resubmit on the same slot."""
+        if type(max_queue_seconds) is not int or max_queue_seconds <= 0:
+            raise RunnerError('INVALID_INPUT', 'Queue timeout must be a positive integer.', 2)
+        if type(max_retries) is not int or max_retries < 0:
+            raise RunnerError('INVALID_INPUT', 'Max queue retries must be non-negative.', 2)
+
+        refresh_errors = []
+        if run_id:
+            target = self.store.get(run_id)
+            acc = next((a for a in accounts if a['account_id'] == target['account_id']), self.store.account(target['account_id']))
+            refresh_errors.extend(self.refresh(acc, run_id=run_id))
+            candidates = [self.store.get(run_id)]
+        else:
+            fleet_errs = self.refresh_fleet(accounts)
+            for aid, errs in fleet_errs.items():
+                for err in errs:
+                    err.setdefault('account_id', aid)
+                    refresh_errors.append(err)
+            candidates = []
+            for acc in accounts:
+                candidates.extend(self.store.active(acc['account_id']))
+
+        current_dt = self._parse_utc(now_fn()) if now_fn else datetime.now(timezone.utc)
+        actions = []
+        for row in candidates:
+            if row['phase'] != 'TRACKED' or row.get('status') not in (None, 'QUEUED'):
+                continue
+            since_raw = row.get('queued_since') or row.get('accepted_at') or row['created_at']
+            queued_seconds = (current_dt - self._parse_utc(since_raw)).total_seconds()
+            if queued_seconds < max_queue_seconds:
+                continue
+            rid = row['run_id']
+            acc = self.store.account(row['account_id'])
+            retries_used = (row.get('attempt_index') or 1) - 1
+            reason = f'queue timeout ({int(queued_seconds)}s >= {max_queue_seconds}s)'
+            entry = {
+                'cancelled_run_id': rid,
+                'new_run_id': None,
+                'account_id': acc['account_id'],
+                'account_alias': acc['alias'],
+                'queued_seconds': round(queued_seconds, 2),
+                'action': None,
+                'attempt_index': row.get('attempt_index') or 1,
+                'error': None,
+            }
+            try:
+                if resubmit and retries_used < max_retries:
+                    _, new_run = self.resubmit_on_same_slot(acc, row, reason=reason, routing_mode='queue_retry')
+                    entry.update(new_run_id=new_run['run_id'], action='cancelled_and_resubmitted',
+                                 attempt_index=new_run.get('attempt_index'))
+                else:
+                    self.cancel(acc, rid, reason=reason)
+                    entry['action'] = 'cancelled_retry_exhausted' if resubmit else 'cancelled'
+            except RunnerError as exc:
+                entry['action'] = 'failed'
+                entry['error'] = {'code': exc.code, 'message': exc.message, 'exit_code': exc.exit_code}
+            actions.append(entry)
+        return actions, refresh_errors
+
+    def watch(self, target_run_ids, *, poll_interval=15, queue_timeout=300, max_queue_retries=2,
+              resubmit=True, timeout=3600, sleep_fn=time.sleep, now_fn=None):
+        """Poll runs until terminal, auto-cancelling and resubmitting queued runs on the same slot past queue_timeout."""
+        if not isinstance(poll_interval, (int, float)) or isinstance(poll_interval, bool) or poll_interval <= 0:
+            raise RunnerError('INVALID_INPUT', 'Poll interval must be positive.', 2)
+        if type(queue_timeout) is not int or queue_timeout < 0:
+            raise RunnerError('INVALID_INPUT', 'Queue timeout must be non-negative.', 2)
+        if type(max_queue_retries) is not int or max_queue_retries < 0:
+            raise RunnerError('INVALID_INPUT', 'Max queue retries must be non-negative.', 2)
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+            raise RunnerError('INVALID_INPUT', 'Watch timeout must be positive.', 2)
+
+        tracked_ids = list(dict.fromkeys(target_run_ids))
+        hold_phases = ('RESERVED', 'DISPATCHING', 'UNCERTAIN', 'TRACKED')
+        start_dt = self._parse_utc(now_fn()) if now_fn else datetime.now(timezone.utc)
+        all_actions = []
+        last_errors = []
+        timed_out = False
+
+        while True:
+            current_rows = [self.store.get(rid) for rid in tracked_ids]
+            active_rows = [r for r in current_rows if r['phase'] in hold_phases]
+            if not active_rows:
+                break
+
+            active_accounts = []
+            seen_aids = set()
+            for r in active_rows:
+                aid = r['account_id']
+                if aid not in seen_aids:
+                    seen_aids.add(aid)
+                    active_accounts.append(self.store.account(aid))
+
+            last_errors = []
+            if queue_timeout > 0:
+                if len(active_rows) == 1:
+                    actions, errs = self.enforce_queue_timeouts(
+                        active_accounts, max_queue_seconds=queue_timeout, max_retries=max_queue_retries,
+                        run_id=active_rows[0]['run_id'], resubmit=resubmit, now_fn=now_fn,
+                    )
+                else:
+                    actions, errs = self.enforce_queue_timeouts(
+                        active_accounts, max_queue_seconds=queue_timeout, max_retries=max_queue_retries,
+                        resubmit=resubmit, now_fn=now_fn,
+                    )
+                    active_set = {r['run_id'] for r in active_rows}
+                    actions = [a for a in actions if a['cancelled_run_id'] in active_set]
+                last_errors.extend(errs)
+                for act in actions:
+                    all_actions.append(act)
+                    if act.get('new_run_id'):
+                        tracked_ids = [act['new_run_id'] if x == act['cancelled_run_id'] else x for x in tracked_ids]
+            else:
+                if len(active_rows) == 1:
+                    last_errors.extend(self.refresh(active_accounts[0], run_id=active_rows[0]['run_id']))
+                else:
+                    fleet_errs = self.refresh_fleet(active_accounts)
+                    for aid, errs in fleet_errs.items():
+                        for err in errs:
+                            err.setdefault('account_id', aid)
+                            last_errors.append(err)
+
+            current_rows = [self.store.get(rid) for rid in tracked_ids]
+            active_rows = [r for r in current_rows if r['phase'] in hold_phases]
+            if not active_rows:
+                break
+
+            now_dt = self._parse_utc(now_fn()) if now_fn else datetime.now(timezone.utc)
+            remaining = timeout - (now_dt - start_dt).total_seconds()
+            if remaining <= 0:
+                timed_out = True
+                break
+
+            delay = min(float(poll_interval), remaining)
+            for acc in active_accounts:
+                throttle = self.store.fleet_slots(account_ids=[acc['account_id']])['accounts'][0].get('provider_throttle')
+                if throttle and throttle.get('active') and throttle.get('not_before'):
+                    wait_s = (self._parse_utc(throttle['not_before']) - now_dt).total_seconds()
+                    if wait_s > delay:
+                        delay = min(wait_s, remaining)
+            if delay > 0:
+                sleep_fn(delay)
+
+        final_runs = [self.store.get(rid) for rid in tracked_ids]
+        return {'runs': final_runs, 'queue_actions': all_actions, 'timed_out': timed_out, 'errors': last_errors}

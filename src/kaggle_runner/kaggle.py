@@ -422,10 +422,23 @@ class Adapter:
     def status(self, run):
         from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
         req = self._exact(ApiGetKernelSessionStatusRequest, run)
-        status = self._api.get_kernel_session_status(req).get('status')
+        reply = self._api.get_kernel_session_status(req)
+        if not isinstance(reply, dict):
+            raise _error('MALFORMED_STATUS')
+        if 'status' not in reply and not reply.get('error'):
+            return 'QUEUED'  # Proto3 omits default enum 0 (KernelWorkerStatus.QUEUED).
+        status = reply.get('status')
         if not isinstance(status, str) or not re.fullmatch('[A-Za-z_]{1,64}', status):
             raise _error('MALFORMED_STATUS')
         return status.upper()
+
+    def delete(self, run):
+        from kagglesdk.kernels.types.kernels_api_service import ApiDeleteKernelRequest
+        req = self._request(ApiDeleteKernelRequest, run, None)
+        reply = self._api.delete_kernel(req)
+        if isinstance(reply, dict) and (reply.get('errorMessage') or reply.get('error')):
+            raise _error('CANCEL_FAILED', 7)
+        return {'deleted': True, 'ref': self._ref(run)}
 
     def reconcile(self, run, folder):
         from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest

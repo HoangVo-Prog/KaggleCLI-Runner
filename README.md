@@ -32,18 +32,19 @@ read -rsp "Kaggle API token: " KAGGLE_API_TOKEN; echo; export KAGGLE_API_TOKEN
 kgr auth check
 ```
 
-To pool multiple team accounts with automatic free-slot routing:
+To pool multiple team accounts from `.env` (or manual `account add`) with automatic free-slot routing:
 
 ```bash
-kgr account add --owner user-a --alias team-a --credential-ref env:TOK_A
-kgr account add --owner user-b --alias team-b --credential-ref env:TOK_B
-kgr slots --cached
+kgr account sync --env-file .env --tag team
+kgr --env-file .env slots --cached
 ```
 
 **3. Submit a script or notebook**
 
 ```bash
-kgr submit train.py --compute cpu --key exp-001 --timeout-seconds 600 --json
+kgr --env-file .env submit train.py --compute cpu --key exp-001 --timeout-seconds 600 --json
+# Or auto-watch and auto-cancel/resubmit on the same slot if queued > 5 min (300s):
+kgr --env-file .env submit train.py --compute cpu --key exp-001 --watch --queue-timeout 300 --json
 ```
 
 **4. Track status & download exact-version artifacts**
@@ -72,22 +73,26 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 | Command | Purpose |
 |---|---|
 | `configure` | Register the primary account (`--owner`) or adjust `--cpu-limit` / `--gpu-limit` |
-| `account` | Manage multi-account pool (`add`, `list`, `show`, `check`, `update`, `rotate`, `drain`, `remove`) |
+| `account` | Manage multi-account pool (`add`, `sync`, `list`, `show`, `check`, `update`, `rotate`, `drain`, `remove`) |
 | `quota` | Manage per-member fair-share hold/GPU limits (`set`, `list`, `remove`) |
 | `auth check` | Verify token is active and belongs to the configured owner (`--account` optional) |
 | `validate` | Offline-validate `.py` / `.ipynb`, attachments, and timeout (never executes code) |
-| `submit` | Dynamically pick an eligible free-slot account (or `--account`) and submit workload |
+| `submit` | Dynamically pick an eligible free-slot account (or `--account`) and submit (`--watch` optional) |
+| `cancel` | Cancel an active tracked run on Kaggle (`DeleteKernel`) and free its slot (`--resubmit` optional) |
+| `watch` | Poll runs until terminal, auto-cancelling `QUEUED` runs past limit (`300s`) and resubmitting on same slot |
 | `slots` | Show fleet headroom + per-account CPU/GPU holds, backoff, and GPU quota |
 | `list` | Filter and list runs across the fleet from the local ledger only (always offline) |
 | `report` | Reconcile fleet and summarize runs / grouped analytics (`--csv` / `--markdown`) |
 | `stats` | Summarize aggregated fleet/user/account run & failover analytics |
 | `status` | Auto-route and inspect one run by `RUN_ID` or `--key` (`--cached` offline) |
-| `refresh` | Reconcile one run or all active accounts concurrently against Kaggle |
+| `refresh` | Reconcile one run or all active accounts (`--max-queue-seconds` optional) |
 | `logs` | Auto-route and retrieve exact-version execution logs (`--out` saves to a new file) |
 | `output` | Auto-route and download exact-version output files into a new directory |
 | `download` | Batch-download `logs/` and `outputs/` separately across one or many accounts |
 | `recover` | Auto-routed run reconciliation/disposition, or per-account / fleet `--pause`/`--resume` |
-| `audit` | Query fleet routing, failover, credential, quota, throttle, and recovery events |
+| `audit` | Query fleet routing, failover, queue retry, cancel, quota, throttle, and recovery events |
+
+*(All commands also accept opt-in `--env-file PATH` to load `.env` variables for that invocation only.)*
 
 ## Documentation
 
@@ -95,10 +100,10 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 - **Reference:** [CLI Reference](docs/cli-reference.md) · [Concepts & Lifecycle](docs/concepts.md) · [Troubleshooting](docs/troubleshooting.md)
 - **Engineering:** [Architecture](docs/architecture.md) · [Kaggle Behavior & Validation](docs/kaggle-behavior.md) · [Maintainers](docs/maintainers.md) · [Changelog](CHANGELOG.md)
 
-## Limitations (v2.0.0)
+## Limitations (v2.1.0)
 
 - Local SQLite pool is scoped to one host (distributed multi-laptop teams require a shared coordinator host/CI runner). Foreground CLI commands only.
-- Public + internet-enabled workloads only; no remote cancellation or automatic resubmission on `UNCERTAIN`.
+- Public + internet-enabled workloads only; cancelling (`kgr cancel`) uses `DeleteKernel` on `kgr`'s per-run slug so it removes remote kernel artifacts while freeing the concurrency slot (never auto-resubmits on `UNCERTAIN`).
 - Tested on native Windows 11 and Linux (Ubuntu 22.04 / WSL2); macOS is not officially verified.
 - Local holds track only submissions sent through this ledger, not Kaggle browser sessions.
 

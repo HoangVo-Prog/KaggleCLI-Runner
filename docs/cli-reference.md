@@ -22,7 +22,7 @@ python -m kaggle_runner COMMAND [ARGUMENTS] [--json]
 | `XDG_DATA_HOME`, `HOME` | Linux/POSIX | State lives in `$XDG_DATA_HOME/kaggle-cli-runner` (if set, must be absolute), else `$HOME/.local/share/kaggle-cli-runner`. |
 | `USERNAME`, `USER`, `LOGNAME` | Both | Operator identity for `recover --disposition` (falls back to OS account lookup, else `OPERATOR_UNKNOWN`). |
 
-`kgr` never reads `kaggle.json`, `.env`, `KAGGLE_USERNAME`, `KAGGLE_KEY`, or proxy environment variables.
+- **No implicit `.env` reads:** `kgr` never reads `kaggle.json`, `KAGGLE_USERNAME`, `KAGGLE_KEY`, proxy env vars, or implicit `.env` files unless explicitly passed via opt-in `--env-file PATH` (which overlays non-empty values for that invocation only and never echoes values).
 
 ## Output envelope (`--json`)
 
@@ -61,9 +61,11 @@ Reconciling inspection commands (`slots`, `report`, `list`, `status`, `refresh`)
 | `output` | yes | yes (incl. signed download) | yes (files, manifest) | no |
 | `download` | if matching runs exist | if matching runs exist | yes (files, manifests) | no |
 | `recover` | for reconciliation | for reconciliation | yes (phases, fences, findings) | no |
+| `cancel` | yes | yes (`DeleteKernel`, optional `SaveKernel`) | yes (`FINISHED/CANCELLED`, optional new hold) | only with `--resubmit` |
+| `watch` | yes | yes (poll `refresh` / `cancel` / `SaveKernel`) | yes | only on queue-timeout resubmit |
 | `audit` | no | no (always cached) | no | no |
 
-No command cancels, deletes, edits, or automatically resubmits remote Kaggle kernels.
+`kgr cancel` and queue-timeout protection (`watch` / `submit --watch`) never auto-resubmit `UNCERTAIN` outcomes.
 
 ## Commands
 
@@ -86,9 +88,10 @@ kgr account update IDENTIFIER [--cpu-limit N] [--gpu-limit N] [--priority N] [--
 kgr account rotate IDENTIFIER --credential-ref REF [--skip-verify] [--json]
 kgr account drain IDENTIFIER --reason TEXT [--json]
 kgr account remove IDENTIFIER [--json]
+kgr account sync --env-file PATH [--tag TAG]... [--priority N] [--cpu-limit N] [--gpu-limit N] [--skip-verify] [--dry-run] [--json]
 ```
 
-Manages the multi-account pool. `IDENTIFIER` matches `account_id`, `alias`, or `username` (case-insensitively). `REF` must use `env:<VAR>`, `file:<ABS_PATH>` (`0600` on POSIX), or `keyring:<service>/<key>`. `remove` requires zero runs (`ACCOUNT_IN_USE` exit `5` otherwise); use `drain` or `update --disable` for accounts with history.
+Manages the multi-account pool. `IDENTIFIER` matches `account_id`, `alias`, or `username` (case-insensitively). `account sync` scans `KAGGLE_OWNER` / `KAGGLE_API_TOKEN` and numbered `KAGGLE_OWNER_<N>` / `KAGGLE_API_TOKEN_<N>` slots from a dotenv file and registers missing accounts without printing secret values. `REF` must use `env:<VAR>`, `file:<ABS_PATH>` (`0600` on POSIX), or `keyring:<service>/<key>`. `remove` requires zero runs (`ACCOUNT_IN_USE` exit `5` otherwise); use `drain` or `update --disable` for accounts with history.
 
 ### `quota`
 
@@ -124,7 +127,7 @@ Offline validation of `.py` (UTF-8, valid Python syntax via `compile`) or `.ipyn
 ### `submit`
 
 ```text
-kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--json]
+kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--watch] [--queue-timeout S] [--max-queue-retries N] [--poll-interval S] [--no-resubmit] [--json]
 ```
 
 Validates input, checks global `--key` replay (`by_key_any`), and atomically selects an eligible account with free slots (unless `--account` is pinned). Dispatches **one** public, internet-enabled workload (`--timeout-seconds` optional). Safely fails over to another eligible account on pre-dispatch auth/throttle errors or definite `REJECTED` codes (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`) unless `--no-failover` or `--account` is set. Never fails over on `UNCERTAIN` (exit `6`).
@@ -159,10 +162,26 @@ Reconciles (unless `--cached`) and displays one run by UUID or `--key`.
 ### `refresh`
 
 ```text
-kgr refresh [RUN_ID] [--account ALIAS] [--tag TAG] [--json]
+kgr refresh [RUN_ID] [--account ALIAS] [--tag TAG] [--max-queue-seconds S] [--resubmit-on-queue-timeout] [--max-queue-retries N] [--json]
 ```
 
-Reconciles a specific `RUN_ID` (auto-routed to its owning account) or reconciles all matching accounts concurrently (`refresh_fleet`), bounded to 30 s per account pass and 5 s per HTTP read. Never queries GPU quota.
+Reconciles a specific `RUN_ID` or all matching accounts concurrently (`refresh_fleet`). When `--max-queue-seconds S` is passed, `QUEUED` runs exceeding `S` seconds are cancelled via `DeleteKernel` (and resubmitted on the exact same slot if `--resubmit-on-queue-timeout` is set).
+
+### `cancel`
+
+```text
+kgr cancel (RUN_ID | --key KEY) [--reason TEXT] [--resubmit] [--json]
+```
+
+Cancels an active `TRACKED` run on Kaggle via `DeleteKernel` (freeing both the Kaggle concurrency slot and local ledger hold immediately) and settles it as `FINISHED/CANCELLED`. With `--resubmit`, immediately submits an identical workload from its verified immutable snapshot onto the **same account/slot**.
+
+### `watch`
+
+```text
+kgr watch (RUN_ID | --key KEY | --all) [--account ALIAS] [--tag TAG] [--interval S] [--queue-timeout S] [--max-queue-retries N] [--no-resubmit] [--timeout S] [--json]
+```
+
+Polls active run(s) every `--interval` seconds (default `15`) until terminal completion or `--timeout` (`3600`). Any run still `QUEUED` for at least `--queue-timeout` seconds (default `300`, i.e., **5 minutes**; `0` disables) is cancelled via `DeleteKernel` and resubmitted on the **same account/slot** (up to `--max-queue-retries`, default `2`, unless `--no-resubmit` is passed). Runs in `RUNNING` are never cancelled by `--queue-timeout`.
 
 ### `logs`
 

@@ -23,7 +23,10 @@ All RPCs target `https://api.kaggle.com/v1/<service>/<rpc>` with a bearer token:
 - **Path-form `ref` & CPU `machineShape`:** `SaveKernel` returns `ref: "/code/OWNER/SLUG"` (stripped by `kgr`), and CPU `GetKernel` returns `machineShape: "None"`.
 - **Normalized model frameworks:** Kaggle normalizes framework casing (e.g. `tensorFlow2` $\to$ `TensorFlow2`), so `kgr` compares attachment refs case-insensitively.
 - **No timeout readback:** `GetKernel` does not return `sessionTimeoutSeconds`. Timeout cannot be verified after submission.
-- **No usable remote cancel:** `CancelKernelSession` requires a numeric `kernel_session_id` not exposed by any RPC `kgr` uses.
+- **Proto3 omitted `QUEUED` status:** Right after `SaveKernel`, `GetKernelSessionStatus` returns HTTP `200 {}` (proto3 omits default enum `0 == KernelWorkerStatus.QUEUED`). `Adapter.status()` maps empty non-error status replies to `'QUEUED'`.
+- **`CancelKernelSession` vs `DeleteKernel` (verified live `2026-12-11`):**
+  - `CancelKernelSession` (`POST /v1/kernels.KernelsApiService/CancelKernelSession`) requires a numeric `kernel_session_id` absent from all public lookup RPCs (`SaveKernel`, `GetKernel`, `ListKernels`, `ListKernelSessionOutput`) and returns **HTTP `403 PERMISSION_DENIED`** (`Permission 'kernelSessions.cancel' was denied`) on standard API tokens.
+  - Because every `kgr` run uses a unique per-run slug (`run-<uuid>`), calling **`DeleteKernel`** on an active `RUNNING`/`QUEUED` run returns **HTTP `200 {}`** and immediately frees Kaggle's concurrency slot (verified live with 5+1 CPU saturation: `Maximum batch CPU session count of 5 reached.` cleared within `3.36 s` of `DeleteKernel`, accepting a replacement `SaveKernel` at `version 1`). Subsequent `DeleteKernel` or status reads on a deleted kernel return `403 PERMISSION_DENIED`.
 
 ## Live concurrency & stress validation
 

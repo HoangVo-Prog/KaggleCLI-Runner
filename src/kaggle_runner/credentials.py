@@ -83,3 +83,84 @@ def resolve_credential(ref: str) -> str:
     if not token or re.search(r'\s', token):
         raise RunnerError('TOKEN_REQUIRED', 'Credential token is missing or contains whitespace.', 3)
     return token
+
+
+_SLOT_NUM = re.compile(r'^(?:KAGGLE_OWNER|KAGGLE_API_TOKEN)_([2-9]\d*|[1-9]\d+)$')
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    """Parse a dotenv-style KEY=VALUE file into a dict without mutating os.environ."""
+    p = Path(path)
+    try:
+        info = p.lstat()
+        reparse = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & reparse) or not p.is_file():
+            raise ValueError('not a regular file')
+        text = p.read_text(encoding='utf-8')
+    except (OSError, UnicodeError, ValueError):
+        raise RunnerError('INVALID_INPUT', 'Env file is missing or unreadable.', 2) from None
+    parsed: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[7:].strip()
+        if '=' not in line:
+            continue
+        key, val = line.split('=', 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key and _ENV_NAME.fullmatch(key):
+            parsed[key] = val
+    return parsed
+
+
+def _optional_priority(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise RunnerError('INVALID_INPUT', 'Priority in env file must be an integer.', 2) from None
+
+
+def discover_env_accounts(env_map: dict[str, str]):
+    """Discover KAGGLE_OWNER[_N] + KAGGLE_API_TOKEN[_N] member slots without exposing token values."""
+    slots: list[tuple[str, str, str, str, str]] = [
+        ('1', 'KAGGLE_OWNER', 'KAGGLE_API_TOKEN', 'KAGGLE_ALIAS', 'KAGGLE_PRIORITY')
+    ]
+    nums: set[int] = set()
+    for k in env_map:
+        m = _SLOT_NUM.match(k)
+        if m:
+            nums.add(int(m.group(1)))
+    for n in sorted(nums):
+        slots.append((str(n), f'KAGGLE_OWNER_{n}', f'KAGGLE_API_TOKEN_{n}', f'KAGGLE_ALIAS_{n}', f'KAGGLE_PRIORITY_{n}'))
+
+    discovered = []
+    skipped = []
+    for slot, owner_k, tok_k, alias_k, prio_k in slots:
+        owner = (env_map.get(owner_k) or '').strip()
+        tok = (env_map.get(tok_k) or '').strip()
+        alias = (env_map.get(alias_k) or '').strip()
+        prio = _optional_priority(env_map.get(prio_k))
+        if owner and tok:
+            discovered.append({
+                'slot': slot,
+                'owner': owner,
+                'alias': alias or owner.lower(),
+                'credential_ref': f'env:{tok_k}',
+                'priority': prio,
+            })
+        else:
+            reason = 'empty' if (not owner and not tok) else ('missing_token' if owner else 'missing_owner')
+            skipped.append({
+                'slot': slot,
+                'owner': owner or None,
+                'credential_ref': f'env:{tok_k}',
+                'reason': reason,
+            })
+    return discovered, skipped

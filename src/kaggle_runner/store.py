@@ -833,6 +833,7 @@ class Store:
                 if (str(data.get('ref')).lower()!=expected.lower() or type(data.get('version')) is not int or data['version']<=0):
                     raise RunnerError('INVALID_RECEIPT','Acceptance requires exact ref and positive version.',6)
                 data['accepted_at']=t
+                data['queued_since']=t
                 canonical = 'https://www.kaggle.com/code/' + expected
                 # The adapter validates the receipt URL and strips query strings. Never
                 # persist an arbitrary URL supplied by a transport or signed download.
@@ -877,14 +878,39 @@ class Store:
             if r['phase'] not in ('TRACKED','OPERATOR_RESOLVED') or not r['version']:
                 raise RunnerError('STALE_REVISION','Observation no longer applies.',5)
             raw=str(status); state=raw.upper(); phase = r['phase']
-            if state in ('ERROR','COMPLETE'):
+            extra = {}
+            if state == 'QUEUED':
+                extra['queued_since'] = r.get('queued_since') or r.get('accepted_at') or t
+            elif state in ('ERROR','COMPLETE'):
                 phase='FINISHED'
                 if r['phase']=='TRACKED':
                     db.execute('UPDATE pools SET retry_at=max(?,server_until) WHERE account_id=? AND compute=? AND gated=1 AND rejected_at<=?',(t,account_id,c,t))
             elif phase=='OPERATOR_RESOLVED' and state in ('QUEUED','RUNNING','NEW_SCRIPT'):
                 phase='TRACKED'
+                if state == 'QUEUED':
+                    extra['queued_since'] = r.get('queued_since') or r.get('accepted_at') or t
                 db.execute('UPDATE pools SET paused=? WHERE account_id=? AND compute=?',(t,account_id,c))
-            return self._change(db,r,phase,status=state,raw_status=raw,observed_at=t,read_error=None,read_error_at=None)
+            return self._change(db,r,phase,status=state,raw_status=raw,observed_at=t,read_error=None,read_error_at=None,**extra)
+
+    def mark_cancelled(self, account_id, run_id, revision, *, reason='operator cancel', method='delete_kernel'):
+        """Settle a tracked run as terminal FINISHED/CANCELLED after remote deletion."""
+        with self.sender_lock(account_id, run_id), self._tx(True) as db:
+            r = self._run(db, account_id, run_id)
+            if r['phase'] == 'FINISHED' and r.get('status') == 'CANCELLED':
+                return r
+            if r['phase'] != 'TRACKED':
+                raise RunnerError('CANNOT_CANCEL', 'Only active tracked runs can be cancelled.', 5)
+            if r['revision'] != revision:
+                raise RunnerError('STALE_REVISION', 'Run state changed before cancellation.', 5)
+            t = now()
+            c = r['compute']
+            db.execute('UPDATE pools SET retry_at=max(?,server_until) WHERE account_id=? AND compute=? AND gated=1 AND rejected_at<=?',
+                       (t, account_id, c, t))
+            settled = self._change(db, r, 'FINISHED', status='CANCELLED', raw_status='CANCELLED', code='CANCELLED',
+                                   observed_at=t, cancel_reason=reason,
+                                   cancel_method=method, read_error=None, read_error_at=None)
+            self._event(db, account_id, 'CANCELLED', c, run_id, json.dumps({'reason': reason, 'method': method}))
+            return settled
 
     def active(self,account_id,compute=None):
         sql=f'SELECT * FROM runs WHERE account_id=? AND phase IN {HOLD}'
@@ -903,13 +929,13 @@ class Store:
             rows=[self._decode(x) for x in db.execute('SELECT * FROM runs'+where+' ORDER BY created_at DESC,run_id DESC LIMIT ?',(*args,limit))]
             counts={'matching_count':0,'displayed_count':len(rows),'accepted_ever':0,'mismatches':0,'buckets':{}}
             for phase,status,accepted,mismatch,n in db.execute("SELECT phase,json_extract(payload,'$.status'),json_extract(payload,'$.accepted_at') IS NOT NULL,coalesce(json_extract(payload,'$.mismatch'),0),count(*) FROM runs"+where+' GROUP BY 1,2,3,4',args):
-                bucket = status if phase in ('TRACKED','FINISHED') and status in ('QUEUED','RUNNING','COMPLETE','ERROR') else phase
+                bucket = status if phase in ('TRACKED','FINISHED') and status in ('QUEUED','RUNNING','COMPLETE','ERROR','CANCELLED') else phase
                 counts['buckets'][bucket]=counts['buckets'].get(bucket,0)+n
                 counts['matching_count']+=n; counts['accepted_ever']+=n*accepted; counts['mismatches']+=n*bool(mismatch)
             buckets = counts.pop('buckets')
             names = {'TRACKED':'accepted_active','COMPLETE':'completed','ERROR':'failed_execution'}
             counts.update(dict.fromkeys(('accepted_active', 'queued', 'running', 'completed',
-                                         'failed_execution', 'rejected', 'uncertain', 'reserved',
+                                         'failed_execution', 'cancelled', 'rejected', 'uncertain', 'reserved',
                                          'dispatching', 'not_sent', 'operator_resolved'), 0))
             for bucket, n in buckets.items():
                 counts[names.get(bucket,bucket.lower())]=n
@@ -1189,12 +1215,12 @@ class Store:
                 'SELECT * FROM runs' + where + ' ORDER BY created_at DESC, run_id DESC', args).fetchall()]
             counts = {'matching_count': 0, 'displayed_count': len(rows), 'accepted_ever': 0, 'mismatches': 0}
             counts.update(dict.fromkeys(('accepted_active', 'queued', 'running', 'completed',
-                                         'failed_execution', 'rejected', 'uncertain', 'reserved',
+                                         'failed_execution', 'cancelled', 'rejected', 'uncertain', 'reserved',
                                          'dispatching', 'not_sent', 'operator_resolved'), 0))
             names = {'TRACKED': 'accepted_active', 'COMPLETE': 'completed', 'ERROR': 'failed_execution'}
             for r in all_rows:
                 p, st = r['phase'], r.get('status')
-                bucket = st if p in ('TRACKED', 'FINISHED') and st in ('QUEUED', 'RUNNING', 'COMPLETE', 'ERROR') else p
+                bucket = st if p in ('TRACKED', 'FINISHED') and st in ('QUEUED', 'RUNNING', 'COMPLETE', 'ERROR', 'CANCELLED') else p
                 key = names.get(bucket, bucket.lower())
                 counts[key] = counts.get(key, 0) + 1
                 counts['matching_count'] += 1
@@ -1221,7 +1247,7 @@ class Store:
                     for gk in gkeys:
                         g = grouped.setdefault(gk, {
                             'group': gk, 'total': 0, 'accepted_ever': 0, 'completed': 0,
-                            'failed_execution': 0, 'rejected': 0, 'uncertain': 0, 'active': 0,
+                            'failed_execution': 0, 'cancelled': 0, 'rejected': 0, 'uncertain': 0, 'active': 0,
                             'failovers': 0, 'rate_limits': 0, 'capacity_rejections': 0,
                         })
                         g['total'] += 1
@@ -1231,6 +1257,8 @@ class Store:
                             g['completed'] += 1
                         elif r['phase'] == 'FINISHED' and r.get('status') == 'ERROR':
                             g['failed_execution'] += 1
+                        elif r['phase'] == 'FINISHED' and r.get('status') == 'CANCELLED':
+                            g['cancelled'] += 1
                         elif r['phase'] == 'REJECTED':
                             g['rejected'] += 1
                         elif r['phase'] == 'UNCERTAIN':

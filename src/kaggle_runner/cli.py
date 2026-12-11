@@ -23,10 +23,12 @@ class Parser(argparse.ArgumentParser):
 
 def build_parser():
     p = Parser(prog='kgr', description='Manage public, internet-enabled Kaggle workloads across accounts.')
+    p.add_argument('--env-file', type=Path, help='load KEY=VALUE entries into this invocation only')
     subs = p.add_subparsers(dest='op', required=True)
     def cmd(name, help):
         sub = subs.add_parser(name, help=help)
         sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        sub.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         return sub
     cfg = cmd('configure', 'register the primary account or adjust its limits')
     cfg.add_argument('--owner', required=True)
@@ -38,6 +40,8 @@ def build_parser():
     def acmd(name, help):
         sub = acct_subs.add_parser(name, help=help)
         sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        if name != 'sync':
+            sub.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         return sub
     a_add = acmd('add', 'register an account in the pool')
     a_add.add_argument('--owner', required=True)
@@ -75,12 +79,21 @@ def build_parser():
     a_drn.add_argument('identifier')
     a_drn.add_argument('--reason', required=True)
     acmd('remove', 'remove an unused account with zero runs').add_argument('identifier')
+    a_sync = acmd('sync', 'register missing accounts from a .env file')
+    a_sync.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help='path to dotenv file')
+    a_sync.add_argument('--tag', action='append', default=[])
+    a_sync.add_argument('--priority', type=int, default=100)
+    a_sync.add_argument('--cpu-limit', type=int)
+    a_sync.add_argument('--gpu-limit', type=int)
+    a_sync.add_argument('--skip-verify', action='store_true')
+    a_sync.add_argument('--dry-run', action='store_true')
 
     qcmd = cmd('quota', 'manage member fair-share quotas')
     q_subs = qcmd.add_subparsers(dest='quota_op', required=True)
     def qsub(name, help):
         sub = q_subs.add_parser(name, help=help)
         sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        sub.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         return sub
     q_set = qsub('set', 'set or update member quota limits')
     q_set.add_argument('--member', required=True)
@@ -108,6 +121,11 @@ def build_parser():
             s.add_argument('--strategy', choices=['balanced', 'pack', 'least-used'], default='balanced')
             s.add_argument('--no-failover', action='store_true')
             s.add_argument('--submitted-by')
+            s.add_argument('--watch', action='store_true', help='wait for completion with queue-timeout auto-cancel')
+            s.add_argument('--queue-timeout', type=int, default=300)
+            s.add_argument('--max-queue-retries', type=int, default=2)
+            s.add_argument('--poll-interval', type=float, default=15.0)
+            s.add_argument('--no-resubmit', action='store_true')
 
     for name in ('slots', 'report', 'list', 'stats'):
         help_text = {'slots': 'inspect current pools', 'stats': 'summarize fleet run analytics'}.get(name, 'inspect run history')
@@ -139,6 +157,28 @@ def build_parser():
     rf.add_argument('run_id', nargs='?')
     rf.add_argument('--account')
     rf.add_argument('--tag')
+    rf.add_argument('--max-queue-seconds', type=int)
+    rf.add_argument('--resubmit-on-queue-timeout', action='store_true')
+    rf.add_argument('--max-queue-retries', type=int, default=2)
+
+    cn = cmd('cancel', 'cancel an active tracked run on Kaggle and release its slot')
+    cng = cn.add_mutually_exclusive_group(required=True)
+    cng.add_argument('run_id', nargs='?')
+    cng.add_argument('--key')
+    cn.add_argument('--reason', default='operator cancel')
+    cn.add_argument('--resubmit', action='store_true', help='resubmit immediately on the freed slot')
+
+    wt = cmd('watch', 'watch active runs, auto-cancelling past queue timeout and resubmitting on same slot')
+    wt.add_argument('run_id', nargs='?')
+    wt.add_argument('--key')
+    wt.add_argument('--all', action='store_true', dest='all_runs')
+    wt.add_argument('--account')
+    wt.add_argument('--tag')
+    wt.add_argument('--interval', type=float, default=15.0)
+    wt.add_argument('--queue-timeout', type=int, default=300)
+    wt.add_argument('--max-queue-retries', type=int, default=2)
+    wt.add_argument('--no-resubmit', action='store_true')
+    wt.add_argument('--timeout', type=int, default=3600)
 
     for kind in ('output', 'logs'):
         s = cmd(kind, 'retrieve exact-version ' + kind)
@@ -208,10 +248,10 @@ def run_view(run, *, failed_over_from=None):
     # Report only operational fields, never local snapshot contents or caller keys.
     fields = ('run_id', 'account_id', 'username', 'account_alias', 'source_name', 'kind', 'compute',
               'sha256', 'phase', 'revision', 'expected_slug', 'ref', 'url', 'version',
-              'kernel_id', 'created_at', 'dispatched_at', 'accepted_at', 'status',
+              'kernel_id', 'created_at', 'dispatched_at', 'accepted_at', 'queued_since', 'status',
               'raw_status', 'observed_at', 'read_error', 'read_error_at', 'code',
               'mismatch', 'started_at', 'ended_at', 'duration_seconds', 'timing_provenance',
-              'timeout_seconds', 'disposition')
+              'timeout_seconds', 'disposition', 'cancel_reason', 'cancel_method')
     row = {k: run.get(k) for k in fields}
     row.update(provider_url=run.get('provider_url'), attributed_at=row['accepted_at'],
                provider_accepted_at=None, timing_provenance='no_exact_execution_endpoints',
@@ -370,6 +410,84 @@ def handle(args, root, adapter_factory, result):
             result['account'] = account_info(removed)
             result['removed'] = True
             return
+        if aop == 'sync':
+            env_path = getattr(args, 'env_file', None)
+            if env_path is None:
+                invalid('Provide --env-file <path> to sync accounts.')
+            from .credentials import discover_env_accounts, load_env_file
+            env_map = load_env_file(env_path)
+            discovered, skipped = discover_env_accounts(env_map)
+            existing_accs = store.accounts()
+            by_canonical = {a['username'].lower(): a for a in existing_accs}
+            by_alias = {a['alias']: a for a in existing_accs}
+            added, existing, failed, sync_errors = [], [], [], []
+            eng = None if (args.skip_verify or args.dry_run) else engine()
+            env_backup = {k: os.environ.get(k) for k, v in env_map.items() if v}
+            try:
+                for k, v in env_map.items():
+                    if v:
+                        os.environ[k] = v
+                for item in discovered:
+                    canonical = item['owner'].lower()
+                    if canonical in by_canonical:
+                        cur = by_canonical[canonical]
+                        existing.append({'account_id': cur['account_id'], 'owner': cur['username'],
+                                         'alias': cur['alias'], 'credential_ref': cur['credential_ref']})
+                        continue
+                    alias = item['alias']
+                    if alias in by_alias:
+                        alias = canonical
+                    prio = item['priority'] if item['priority'] is not None else args.priority
+                    if args.dry_run:
+                        added.append({'account_id': None, 'owner': item['owner'], 'alias': alias,
+                                      'credential_ref': item['credential_ref'], 'priority': prio,
+                                      'tags': list(args.tag), 'verified': False, 'dry_run': True})
+                        continue
+                    try:
+                        acc = store.add_account(
+                            item['owner'], alias, item['credential_ref'],
+                            cpu_limit=args.cpu_limit, gpu_limit=args.gpu_limit,
+                            priority=prio, tags=args.tag,
+                        )
+                    except RunnerError as exc:
+                        failed.append({'slot': item['slot'], 'owner': item['owner'],
+                                       'credential_ref': item['credential_ref'], 'code': exc.code, 'error': exc.message})
+                        sync_errors.append({'account_id': None, 'run_id': None, 'code': exc.code,
+                                            'message': exc.message, 'exit_code': exc.exit_code})
+                        continue
+                    if not args.skip_verify:
+                        try:
+                            eng.verify(acc)
+                        except RunnerError as exc:
+                            store.remove_account(acc['account_id'])
+                            failed.append({'slot': item['slot'], 'owner': item['owner'],
+                                           'credential_ref': item['credential_ref'], 'code': exc.code, 'error': exc.message})
+                            sync_errors.append({'account_id': acc['account_id'], 'run_id': None,
+                                                'code': exc.code, 'message': exc.message, 'exit_code': exc.exit_code})
+                            continue
+                    by_canonical[canonical] = acc
+                    by_alias[alias] = acc
+                    added.append({'account_id': acc['account_id'], 'owner': acc['username'], 'alias': acc['alias'],
+                                  'credential_ref': acc['credential_ref'], 'priority': acc['priority'],
+                                  'tags': acc['tags'], 'verified': not args.skip_verify})
+            finally:
+                for k, prev in env_backup.items():
+                    if prev is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = prev
+            result['sync'] = {'added': added, 'existing': existing, 'skipped': skipped,
+                              'failed': failed, 'dry_run': args.dry_run}
+            result['errors'] = sync_errors
+            result['partial'] = bool(sync_errors)
+            if store.accounts():
+                result.update(store.fleet_slots())
+            else:
+                result['accounts'] = []
+            if sync_errors:
+                e = next((x for x in sync_errors if x['exit_code'] == 3), sync_errors[0])
+                raise RunnerError(e['code'], 'One or more synced accounts failed verification.', e['exit_code'])
+            return
 
     if op == 'quota':
         qop = args.quota_op
@@ -394,10 +512,10 @@ def handle(args, root, adapter_factory, result):
 
     run_id = getattr(args, 'run_id', None)
     run = None
-    if op in ('status', 'logs', 'output', 'refresh', 'recover') and run_id:
+    if op in ('status', 'logs', 'output', 'refresh', 'recover', 'cancel', 'watch') and run_id:
         run = store.get(run_id)
         account = store.account(run['account_id'])
-    elif op == 'status' and args.key is not None:
+    elif op in ('status', 'cancel', 'watch') and getattr(args, 'key', None) is not None:
         run = store.by_key_any(args.key)
         if not run:
             raise RunnerError('RUN_NOT_FOUND', 'No matching key in the ledger.', 2)
@@ -434,7 +552,16 @@ def handle(args, root, adapter_factory, result):
         if run_id:
             if not cached:
                 eng = engine()
-                errors.extend(read(eng.refresh, account, run_id=run_id) or [])
+                if op == 'refresh' and getattr(args, 'max_queue_seconds', None) is not None:
+                    q_actions, q_errs = eng.enforce_queue_timeouts(
+                        [account], max_queue_seconds=args.max_queue_seconds,
+                        max_retries=args.max_queue_retries, run_id=run_id,
+                        resubmit=args.resubmit_on_queue_timeout,
+                    )
+                    errors.extend(q_errs)
+                    result['queue_actions'] = q_actions
+                else:
+                    errors.extend(read(eng.refresh, account, run_id=run_id) or [])
             if op == 'status':
                 result['run'] = run_view(store.get(run_id))
             else:
@@ -454,11 +581,20 @@ def handle(args, root, adapter_factory, result):
                 identity = result['account'] = account_info(target_accounts[0])
             if not cached:
                 eng = engine()
-                fleet_errs = eng.refresh_fleet(target_accounts)
-                for taid, errs in fleet_errs.items():
-                    for err in errs:
-                        err.setdefault('account_id', taid)
-                        errors.append(err)
+                if op == 'refresh' and getattr(args, 'max_queue_seconds', None) is not None:
+                    q_actions, q_errs = eng.enforce_queue_timeouts(
+                        target_accounts, max_queue_seconds=args.max_queue_seconds,
+                        max_retries=args.max_queue_retries,
+                        resubmit=args.resubmit_on_queue_timeout,
+                    )
+                    errors.extend(q_errs)
+                    result['queue_actions'] = q_actions
+                else:
+                    fleet_errs = eng.refresh_fleet(target_accounts)
+                    for taid, errs in fleet_errs.items():
+                        for err in errs:
+                            err.setdefault('account_id', taid)
+                            errors.append(err)
             if op == 'slots':
                 if args.quota:
                     errored_aids = {e['account_id'] for e in errors}
@@ -518,6 +654,81 @@ def handle(args, root, adapter_factory, result):
         result['account'] = account_info(winner)
         result.update(run_id=settled['run_id'], run=run_view(settled, failed_over_from=failed_over))
         submission_result(settled)
+        if args.watch and settled['phase'] == 'TRACKED':
+            w = engine().watch(
+                [settled['run_id']], poll_interval=args.poll_interval,
+                queue_timeout=args.queue_timeout, max_queue_retries=args.max_queue_retries,
+                resubmit=not args.no_resubmit,
+            )
+            final_run = w['runs'][-1]
+            result['account'] = account_info(store.account(final_run['account_id']))
+            result.update(run_id=final_run['run_id'],
+                          run=run_view(final_run, failed_over_from=failed_over),
+                          watch={'queue_actions': w['queue_actions'], 'timed_out': w['timed_out']})
+            if w['timed_out']:
+                raise RunnerError('WATCH_TIMEOUT', 'Watch timeout elapsed before run finished.', 5, run_id=final_run['run_id'])
+    elif op == 'cancel':
+        if not args.reason or not args.reason.strip():
+            invalid('Cancel requires a nonempty --reason.')
+        if args.resubmit:
+            winner, new_run = engine().resubmit_on_same_slot(
+                account, run, reason=args.reason.strip(), routing_mode='manual_resubmit',
+            )
+            cancelled_row = store.get(run['run_id'])
+            result['account'] = account_info(winner)
+            result['cancelled_run'] = run_view(cancelled_row)
+            result['resubmitted_run'] = run_view(new_run)
+            result['run'] = result['resubmitted_run']
+            result['run_id'] = new_run['run_id']
+            result.update(store.slots(winner['account_id']))
+            submission_result(new_run)
+        else:
+            cancelled_row = engine().cancel(account, run['run_id'], reason=args.reason.strip())
+            result['cancelled_run'] = run_view(cancelled_row)
+            result['run'] = result['cancelled_run']
+            result.update(store.slots(account['account_id']))
+    elif op == 'watch':
+        has_single = bool(run_id)
+        if has_single == bool(args.all_runs):
+            invalid('Specify run_id / --key, or pass --all (not both).')
+        if has_single and (args.account or args.tag):
+            invalid('--account and --tag apply only with --all.')
+        if has_single:
+            target_ids = [run_id]
+        else:
+            target_accounts = [store.account_by_ref(args.account)] if args.account else store.accounts(tag=args.tag)
+            if not target_accounts:
+                raise RunnerError('NOT_CONFIGURED', 'No matching accounts configured.', 2)
+            target_ids = []
+            for acc in target_accounts:
+                target_ids.extend(r['run_id'] for r in store.active(acc['account_id']))
+        if not target_ids:
+            result['watch'] = {'queue_actions': [], 'timed_out': False, 'runs': []}
+            result['runs'] = []
+            result.update(store.fleet_slots(account_ids=[a['account_id'] for a in store.accounts(tag=args.tag)] if not args.account else [store.account_by_ref(args.account)['account_id']]))
+            return
+        w = engine().watch(
+            target_ids, poll_interval=args.interval, queue_timeout=args.queue_timeout,
+            max_queue_retries=args.max_queue_retries, resubmit=not args.no_resubmit, timeout=args.timeout,
+        )
+        run_views = [run_view(r) for r in w['runs']]
+        result['watch'] = {'queue_actions': w['queue_actions'], 'timed_out': w['timed_out'], 'runs': run_views}
+        result['runs'] = run_views
+        result['errors'] = w['errors']
+        result['partial'] = bool(w['errors'])
+        if len(w['runs']) == 1:
+            result['run'] = run_views[0]
+            result['run_id'] = run_views[0]['run_id']
+            result['account'] = account_info(store.account(w['runs'][0]['account_id']))
+            result.update(store.slots(w['runs'][0]['account_id']))
+        else:
+            seen_aids = list(dict.fromkeys(r['account_id'] for r in w['runs']))
+            result.update(store.fleet_slots(account_ids=seen_aids))
+        if w['timed_out']:
+            raise RunnerError('WATCH_TIMEOUT', 'Watch timeout elapsed before all runs finished.', 5)
+        if w['errors']:
+            e = next((x for x in w['errors'] if x.get('exit_code') == 3), w['errors'][0])
+            raise RunnerError(e.get('code', 'READ_FAILED'), 'Watch ended with read errors.', 3 if e.get('exit_code') == 3 else 7)
     elif op in ('output', 'logs'):
         result['retrieval'] = engine().retrieve(account, run, op, destination=args.out)
     elif op == 'download':
@@ -630,7 +841,7 @@ def quota_line(q):
 
 def _table_rows(data):
     if data.get('groups') is not None:
-        cols = ['group', 'total', 'accepted_ever', 'completed', 'failed_execution', 'rejected',
+        cols = ['group', 'total', 'accepted_ever', 'completed', 'failed_execution', 'cancelled', 'rejected',
                 'uncertain', 'active', 'failovers', 'rate_limits', 'capacity_rejections']
         return cols, [[g.get(c) for c in cols] for g in data['groups']]
     cols = ['run_id', 'account_alias', 'username', 'compute', 'phase', 'status', 'source_name', 'version', 'created_at']
@@ -675,12 +886,12 @@ def human(data):
         for acc in data['accounts']:
             c, g = acc['pools']['cpu'], acc['pools']['gpu']
             lines.append(f"  account {acc['alias']} ({acc['username']}) enabled={acc['enabled']} draining={acc['draining']} CPU {c['occupied']}/{c['limit']} GPU {g['occupied']}/{g['limit']}")
-    for key in ('history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'checks', 'member_quota', 'member_quotas', 'events', 'run', 'runs', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'errors', 'error'):
+    for key in ('history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'sync', 'checks', 'member_quota', 'member_quotas', 'events', 'queue_actions', 'cancelled_run', 'resubmitted_run', 'run', 'runs', 'watch', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'errors', 'error'):
         if key not in data or data[key] in ([], None):
             continue
         if key == 'runs':
             lines.extend(describe_run(row) for row in data[key])
-        elif key == 'run' or (key == 'recovery' and 'run_id' in data[key]):
+        elif key in ('run', 'cancelled_run', 'resubmitted_run') or (key == 'recovery' and 'run_id' in data[key]):
             lines.append(describe_run(data[key]))
         else:
             lines.append(key + ': ' + json.dumps(data[key], ensure_ascii=True, default=str))
@@ -702,12 +913,25 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
               'success': False, 'reason_code': 'OK'}
     exit_code = 0
     fmt = 'text'
+    env_backup = None
     try:
         parser = build_parser()
-        if argv and argv[0] in parser._subparsers._group_actions[0].choices:
-            result['operation'] = argv[0]
+        choices = parser._subparsers._group_actions[0].choices
+        for tok in argv:
+            if not tok.startswith('-') and tok in choices:
+                result['operation'] = tok
+                break
         args = parser.parse_args(argv)
+        result['operation'] = args.op
         fmt = getattr(args, 'format', 'text') or 'text'
+        env_path = getattr(args, 'env_file', None)
+        if env_path is not None:
+            from .credentials import load_env_file
+            env_map = load_env_file(env_path)
+            env_backup = {k: os.environ.get(k) for k, v in env_map.items() if v}
+            for k, v in env_map.items():
+                if v:
+                    os.environ[k] = v
         handle(args, root, adapter_factory, result)
         result['success'] = True
     except SystemExit as exc:  # argparse --help
@@ -718,6 +942,13 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
     except Exception:  # Keep the envelope; never echo raw provider/storage text.
         result.update(reason_code='INTERNAL_ERROR', error='Unexpected internal failure; ledger state preserved.')
         exit_code = 1
+    finally:
+        if env_backup is not None:
+            for k, prev in env_backup.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
     result['generated_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     if '--json' in argv or fmt == 'json':
         print(json.dumps(result, ensure_ascii=True, default=str))

@@ -312,3 +312,17 @@ assert calls == ['IntrospectToken','GetKernelSessionStatus'] and 'kaggle' not in
         self.assertEqual((r['phase'], r['ref'], r['version'], r['kernel_id']), ('TRACKED', self.ref, 1, 7))
         for ref in ('/code/other/slug', '/datasets/'+self.ref, 'code/'+self.ref+'/x'):
             self.assertEqual(_classify({'ref':ref, 'versionNumber':1}, self.ref, 'CPU')['phase'], 'UNCERTAIN', ref)
+
+    def test_status_proto3_empty_is_queued_and_delete_kernel(self):
+        self.run.update(ref=self.ref, version=1)
+        self.replies.extend([
+            (200, {}),
+            (200, {}),
+            (200, {'errorMessage': 'cannot delete'}),
+        ])
+        self.assertEqual(self.adapter.status(self.run), 'QUEUED')
+        self.assertEqual(self.adapter.delete(self.run), {'deleted': True, 'ref': self.ref})
+        self.assertEqual(json.loads(self.calls[-1][0].body), {'userName': 'sample', 'kernelSlug': 'run-test'})
+        with self.assertRaises(RunnerError) as exc:
+            self.adapter.delete(self.run)
+        self.assertEqual(exc.exception.code, 'CANCEL_FAILED')

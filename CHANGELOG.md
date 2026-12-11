@@ -2,6 +2,19 @@
 
 All notable changes to KaggleCLI-Runner are recorded in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-11
+
+### Added
+
+- **Opt-in `--env-file` & `kgr account sync`:**
+  - Any `kgr` command accepts `--env-file <path>` (loading non-empty variables strictly for that invocation and restoring `os.environ` afterward, never logging secrets).
+  - `kgr account sync --env-file .env [--dry-run] [--tag TAG]` automatically discovers `KAGGLE_OWNER[_N]` / `KAGGLE_API_TOKEN[_N]` slots and idempotently registers and verifies missing accounts.
+- **Run cancellation & queue-timeout resubmit (`kgr cancel`, `kgr watch`, `kgr submit --watch`):**
+  - Added `Adapter.delete()` (`DeleteKernel`) and `Store.mark_cancelled()` settling cancelled runs as `FINISHED/CANCELLED` and freeing both remote and local concurrency slots.
+  - `kgr cancel (RUN_ID | --key KEY) [--resubmit]` cancels an active run and optionally resubmits an identical workload from its verified immutable snapshot onto the **exact same account/slot**.
+  - `kgr watch`, `kgr submit --watch`, and `kgr refresh --max-queue-seconds` automatically cancel `QUEUED` runs exceeding `--queue-timeout` (default **300s / 5 minutes**) and resubmit on the same account/slot up to `--max-queue-retries`.
+- **Proto3 `QUEUED` decoding fix:** `Adapter.status()` now decodes empty proto3 `200 {}` `GetKernelSessionStatus` payloads as `'QUEUED'` (matching `KernelWorkerStatus.QUEUED = 0` observed live).
+
 ## [2.0.0] - 2026-12-11
 
 ### Added
