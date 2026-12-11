@@ -2,7 +2,7 @@
 
 **KaggleCLI-Runner** is a standalone, cross-platform (**Windows & Linux**) CLI for submitting Python scripts (`.py`) and Jupyter notebooks (`.ipynb`) to Kaggle and tracking each run to its exact remote kernel version.
 
-Built directly on `kagglesdk==0.1.38` with a durable local SQLite ledger, it handles concurrent submissions, CPU/GPU admission pools, GPU quota checks, rate-limit backoff, conservative recovery, and exact-version log/output downloads.
+Built directly on `kagglesdk==0.1.38` with a durable local SQLite ledger (`v2`), it supports multi-account pooling, dynamic free-slot routing with safe failover, CPU/GPU admission pools, GPU quota checks, rate-limit backoff, conservative recovery, and separated exact-version log/output downloads.
 
 > [!WARNING]
 > **Every submission is public and internet-enabled.** `kgr` always requests `is_private = false` and `enable_internet = true`. Never submit secrets, private data, or code you cannot publish.
@@ -17,10 +17,10 @@ cd KaggleCLI-Runner
 python -m pip install .
 ```
 
-**2. Configure & authenticate** (reads only `KAGGLE_API_TOKEN`, never `kaggle.json` or `.env`)
+**2. Configure & authenticate** (reads credentials via `credential_ref`, e.g. `env:KAGGLE_API_TOKEN`)
 
 ```bash
-# Configure once
+# Single-account quick setup (or register multiple accounts with `kgr account add`)
 kgr configure --owner your-kaggle-username
 
 # Linux / macOS bash
@@ -30,6 +30,14 @@ read -rsp "Kaggle API token: " KAGGLE_API_TOKEN; echo; export KAGGLE_API_TOKEN
 # $env:KAGGLE_API_TOKEN = Read-Host -Prompt 'Kaggle API token' -MaskInput
 
 kgr auth check
+```
+
+To pool multiple team accounts with automatic free-slot routing:
+
+```bash
+kgr account add --owner user-a --alias team-a --credential-ref env:TOK_A
+kgr account add --owner user-b --alias team-b --credential-ref env:TOK_B
+kgr slots --cached
 ```
 
 **3. Submit a script or notebook**
@@ -52,10 +60,10 @@ For full walkthroughs (GPU notebooks, datasets, models, virtualenvs, WSL2), see 
 ## Key capabilities
 
 - **Windows & Linux native:** Uses `msvcrt` + `%LOCALAPPDATA%\KaggleCLI-Runner` on Windows, and `fcntl.flock` + `$XDG_DATA_HOME/kaggle-cli-runner` (`~/.local/share/kaggle-cli-runner`) on Linux.
-- **Independent resource pools:** Default **5 CPU** and **2 GPU (`NvidiaTeslaT4`)** transactional holds across concurrent shells/processes.
-- **GPU quota & rate-limit guards:** Tracks Kaggle GPU quota observations (`kgr slots --quota`) and persists HTTP 429 `Retry-After` backoffs.
-- **Replay & crash safety:** `--key` prevents accidental duplicate sends; uncertain receipts (`UNCERTAIN`, exit `6`) are never auto-resubmitted and recover via `kgr recover`.
-- **Exact-version artifacts:** Downloads logs and output files strictly for the attributed kernel version (`v1`), with SHA-256 and size manifests.
+- **Multi-account pooling & dynamic routing:** Register multiple accounts (`kgr account add`) with `env:`, `file:`, or `keyring:` credential references; `kgr submit` automatically picks an account with free CPU/GPU slots, fails over safely on definite `CAPACITY_*`/`GPU_QUOTA`/`RATE_LIMIT` rejections, and records full routing metadata.
+- **Independent resource pools:** Default **5 CPU** and **2 GPU (`NvidiaTeslaT4`)** transactional holds per account, plus optional team member fair-share quotas (`kgr quota`).
+- **GPU quota & rate-limit guards:** Tracks per-account Kaggle GPU quota (`kgr slots --quota`) and persists HTTP 429 `Retry-After` backoffs.
+- **Fleet management & artifacts:** Auto-routed `status`, `refresh`, `recover`, `stats` (`--csv`/`--markdown`), `audit`, and batch `download` separating `logs/` and `outputs/`.
 
 ## Commands at a glance
 
@@ -63,19 +71,23 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 
 | Command | Purpose |
 |---|---|
-| `configure` | Register the account (`--owner`) or adjust `--cpu-limit` / `--gpu-limit` |
-| `auth check` | Verify `KAGGLE_API_TOKEN` is active and belongs to the configured owner |
+| `configure` | Register the primary account (`--owner`) or adjust `--cpu-limit` / `--gpu-limit` |
+| `account` | Manage multi-account pool (`add`, `list`, `show`, `check`, `update`, `rotate`, `drain`, `remove`) |
+| `quota` | Manage per-member fair-share hold/GPU limits (`set`, `list`, `remove`) |
+| `auth check` | Verify token is active and belongs to the configured owner (`--account` optional) |
 | `validate` | Offline-validate `.py` / `.ipynb`, attachments, and timeout (never executes code) |
-| `submit` | Admit and submit one public, internet-enabled CPU or GPU workload |
-| `slots` | Show CPU/GPU holds, backoff, and GPU quota (`--cached` offline; `--quota` live read) |
-| `list` | List recent runs from the local ledger only (always offline) |
-| `report` | Reconcile outstanding runs and summarize history & pools (`--cached` offline) |
-| `status` | Reconcile and inspect one run by `RUN_ID` or `--key` (`--cached` offline) |
-| `refresh` | Reconcile one run or all outstanding runs against Kaggle |
-| `logs` | Retrieve exact-version execution logs (`--out` saves to a new file) |
-| `output` | Download exact-version output files into a new directory |
-| `download` | Download logs (`logs/`) and output files (`outputs/`) separately for one or more runs |
-| `recover` | Reconcile an uncertain run, record an operator disposition, or fence/resume a pool |
+| `submit` | Dynamically pick an eligible free-slot account (or `--account`) and submit workload |
+| `slots` | Show fleet headroom + per-account CPU/GPU holds, backoff, and GPU quota |
+| `list` | Filter and list runs across the fleet from the local ledger only (always offline) |
+| `report` | Reconcile fleet and summarize runs / grouped analytics (`--csv` / `--markdown`) |
+| `stats` | Summarize aggregated fleet/user/account run & failover analytics |
+| `status` | Auto-route and inspect one run by `RUN_ID` or `--key` (`--cached` offline) |
+| `refresh` | Reconcile one run or all active accounts concurrently against Kaggle |
+| `logs` | Auto-route and retrieve exact-version execution logs (`--out` saves to a new file) |
+| `output` | Auto-route and download exact-version output files into a new directory |
+| `download` | Batch-download `logs/` and `outputs/` separately across one or many accounts |
+| `recover` | Auto-routed run reconciliation/disposition, or per-account / fleet `--pause`/`--resume` |
+| `audit` | Query fleet routing, failover, credential, quota, throttle, and recovery events |
 
 ## Documentation
 
@@ -83,12 +95,12 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 - **Reference:** [CLI Reference](docs/cli-reference.md) · [Concepts & Lifecycle](docs/concepts.md) · [Troubleshooting](docs/troubleshooting.md)
 - **Engineering:** [Architecture](docs/architecture.md) · [Kaggle Behavior & Validation](docs/kaggle-behavior.md) · [Maintainers](docs/maintainers.md) · [Changelog](CHANGELOG.md)
 
-## Limitations (v1.1.0)
+## Limitations (v2.0.0)
 
-- Single Kaggle account per installation; foreground CLI commands only (no daemon/scheduler).
-- Public + internet-enabled workloads only; no remote cancellation or automatic resubmission.
+- Local SQLite pool is scoped to one host (distributed multi-laptop teams require a shared coordinator host/CI runner). Foreground CLI commands only.
+- Public + internet-enabled workloads only; no remote cancellation or automatic resubmission on `UNCERTAIN`.
 - Tested on native Windows 11 and Linux (Ubuntu 22.04 / WSL2); macOS is not officially verified.
-- Local holds track only submissions sent through this installation, not Kaggle browser sessions.
+- Local holds track only submissions sent through this ledger, not Kaggle browser sessions.
 
 ## License
 

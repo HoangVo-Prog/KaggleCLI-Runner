@@ -1,6 +1,7 @@
 """Foreground execution. Store methods finish their transactions before returning."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -121,6 +122,195 @@ class Engine:
                                    type(fields.get('version')) is not int or fields['version'] < 1):
             phase, fields = 'UNCERTAIN', {'code': 'UNATTRIBUTED_RECEIPT'}
         return self.store.settle(account['account_id'], run['run_id'], phase, revision=run['revision'], **fields)
+
+    def submit_routed(self, prepared, *, key=None, account_ref=None, tag=None, strategy='balanced',
+                      failover=True, submitted_by=None):
+        """Select an eligible account with a free slot, reserve, dispatch, and safely fail over on definite rejections."""
+        if key is not None:
+            if not isinstance(key, str) or not key.strip() or len(key) > 200:
+                raise RunnerError('INVALID_KEY', 'Use a nonempty caller key of at most 200 characters.', 2)
+            if account_ref is not None:
+                pinned = self.store.account_by_ref(account_ref)
+                existing = self.store.by_key(pinned['account_id'], key)
+            else:
+                existing = self.store.by_key_any(key)
+            if existing:
+                owner = self.store.account(existing['account_id'])
+                return owner, self._replay(existing, prepared), []
+
+        if submitted_by is None:
+            try:
+                submitted_by = operator_identity()
+            except RunnerError:
+                submitted_by = None
+
+        compute = prepared['compute']
+        if account_ref is not None:
+            candidates = [self.store.account_by_ref(account_ref)]
+        else:
+            candidates = self.store.accounts(enabled_only=True, tag=tag)
+        if not candidates:
+            raise RunnerError('NO_ELIGIBLE_ACCOUNT', 'No enabled accounts match the routing criteria.', 4)
+
+        # Confirmed GPU quota exhaustion across all candidates with no recheck due: zero network calls.
+        if compute == 'gpu':
+            quotas = [self.store.gpu_quota(acc['account_id']) for acc in candidates]
+            if all(q['availability'] == 'exhausted' and not q['recheck_due'] for q in quotas):
+                self.store.check_gpu_quota(candidates[0]['account_id'])
+
+        adapters = {}
+        excluded = []
+        failed_over_from = []
+
+        def get_adapter(acc):
+            aid = acc['account_id']
+            if aid not in adapters:
+                adapters[aid] = self._adapter(acc)
+            return adapters[aid]
+
+        # Preflight reconciliation across candidate accounts with active holds in this pool,
+        # reusing each account's verified adapter so IntrospectToken runs at most once per account.
+        for acc in candidates:
+            aid = acc['account_id']
+            if not self.store.active(aid, compute):
+                continue
+            try:
+                adapter = get_adapter(acc)
+                failures = self.refresh(acc, compute=compute, _adapter=adapter)
+                for failure in failures:
+                    if failure['code'] in ('AUTH', 'AUTH_FAILED', 'RATE_LIMIT', 'RATE_LIMITED') or failure.get('exit_code') == 3:
+                        raise RunnerError(failure['code'], 'Remote preflight unavailable; no workload sent.',
+                                          failure.get('exit_code', 7))
+            except RunnerError as exc:
+                if len(candidates) == 1 or not failover or account_ref is not None:
+                    raise
+                if exc.exit_code == 3:
+                    self.store.record_routing_event(aid, 'CREDENTIAL_UNHEALTHY', compute, None, {'code': exc.code})
+                failed_over_from.append({'account_id': aid, 'account_alias': acc['alias'], 'reason_code': exc.code})
+                excluded.append(aid)
+
+        intent_group_id = str(uuid4())
+        rechecked = False
+        attempt = 0
+        last_account = None
+        last_run = None
+        routing_mode = 'pinned' if account_ref is not None else 'auto'
+
+        while True:
+            rid = str(uuid4())
+            slug = 'run-' + rid.replace('-', '')
+            recheck_candidates = []
+
+            with self.store.sender_lock(None, rid):
+                winner, stored, diag = self._select_with_manifest(
+                    compute, prepared, rid, slug, key=key, account_ref=account_ref, tag=tag,
+                    strategy=strategy, exclude_accounts=excluded, submitted_by=submitted_by,
+                    attempt_index=attempt + 1, intent_group_id=intent_group_id,
+                    routing_mode='failover' if failed_over_from else routing_mode,
+                )
+                if winner is None:
+                    if compute == 'gpu' and diag['recheck_accounts'] and not rechecked:
+                        rechecked = True
+                        recheck_candidates = diag['recheck_accounts']
+                    elif last_run is not None:
+                        return last_account, last_run, failed_over_from
+                    else:
+                        reasons = diag['reasons']
+                        for code, exit_code, msg in [
+                            ('DISPATCH_IN_PROGRESS', 5, 'Another dispatch for this workload is in progress.'),
+                            ('UNRESOLVED_INTENT', 5, 'Reconcile uncertain run before submitting this workload again.'),
+                            ('GPU_QUOTA_EXHAUSTED', 4, 'GPU quota exhausted across eligible accounts.'),
+                            ('RATE_LIMIT', 7, 'Provider rate limit active across eligible accounts.'),
+                            ('POOL_PAUSED', 5, 'Eligible pool(s) are fenced.'),
+                            ('CAPACITY_GATE', 4, 'Eligible pool capacity gate(s) are closed.'),
+                            ('LOCAL_CAPACITY', 4, 'No local headroom across eligible accounts.'),
+                        ]:
+                            if code in reasons:
+                                raise RunnerError(code, msg, exit_code)
+                        raise RunnerError('NO_ELIGIBLE_ACCOUNT', 'No eligible account available.', 4)
+                else:
+                    if stored['run_id'] != rid:
+                        return winner, self._replay(stored, prepared), failed_over_from
+                    attempt += 1
+                    aid = winner['account_id']
+                    settled = None
+                    try:
+                        adapter = get_adapter(winner)
+                        self.store.create_run_dir(aid, rid)
+                        path = self.store.put_snapshot(aid, rid, stored['metadata']['code_file'], prepared['body'])
+                        stage = path.parent
+                        self.store.put_snapshot(aid, rid, 'kernel-metadata.json',
+                                                json.dumps(stored['metadata']).encode('utf-8'))
+                        body = self.store.read_snapshot(stored)
+                        claimed = self.store.claim(aid, rid)
+                        try:
+                            receipt = adapter.push({**claimed, '_snapshot_bytes': body}, stage)
+                        except Exception as e:
+                            receipt = {'phase': 'UNCERTAIN',
+                                       'code': e.code if isinstance(e, RunnerError) else 'LOST_RECEIPT'}
+                        settled = self._receipt(winner, claimed, receipt)
+                    except RunnerError as exc:
+                        current = self.store.get(rid)
+                        if current['phase'] == 'RESERVED':
+                            self.store.settle(aid, rid, 'NOT_SENT', revision=current['revision'], code=exc.code)
+                        if exc.exit_code == 3:
+                            self.store.record_routing_event(aid, 'CREDENTIAL_UNHEALTHY', compute, rid, {'code': exc.code})
+                        if failover and account_ref is None and exc.code in (
+                                'AUTH_FAILED', 'PERMISSION_DENIED', 'TOKEN_REQUIRED', 'PRINCIPAL_MISMATCH',
+                                'RATE_LIMIT', 'UNSAFE_CREDENTIAL_FILE', 'CREDENTIAL_BACKEND_UNAVAILABLE'):
+                            self.store.record_routing_event(aid, 'ROUTING_FAILOVER', compute, rid,
+                                                            {'reason': exc.code, 'intent_group_id': intent_group_id})
+                            failed_over_from.append({'account_id': aid, 'account_alias': winner['alias'], 'reason_code': exc.code})
+                            excluded.append(aid)
+                            continue
+                        if exc.run_id is None:
+                            exc.run_id = rid
+                        raise
+            if recheck_candidates:
+                for acc in recheck_candidates:
+                    try:
+                        self.quota(acc, _adapter=get_adapter(acc))
+                    except RunnerError:
+                        pass
+                continue
+
+            last_account, last_run = winner, settled
+            phase, code = settled['phase'], settled.get('code')
+            if phase == 'UNCERTAIN':
+                # Never fail over on UNCERTAIN: remote kernel may have been created.
+                return winner, settled, failed_over_from
+            if phase == 'REJECTED' and failover and account_ref is None and code in (
+                    'CAPACITY_CPU', 'CAPACITY_GPU', 'GPU_QUOTA', 'RATE_LIMIT', 'AUTH_FAILED', 'PERMISSION_DENIED'):
+                self.store.record_routing_event(aid, 'ROUTING_FAILOVER', compute, rid,
+                                                {'reason': code, 'intent_group_id': intent_group_id})
+                failed_over_from.append({'account_id': aid, 'account_alias': winner['alias'], 'reason_code': code})
+                excluded.append(aid)
+                continue
+            return winner, settled, failed_over_from
+
+    def _select_with_manifest(self, compute, prepared, rid, slug, *, key, account_ref, tag, strategy,
+                              exclude_accounts, submitted_by, attempt_index, intent_group_id, routing_mode):
+        code_file = 'work.py' if prepared['kind'] == 'script' else 'work.ipynb'
+        candidates = ([self.store.account_by_ref(account_ref)] if account_ref is not None
+                      else self.store.accounts(enabled_only=True, tag=tag))
+        templates = {}
+        for acc in candidates:
+            aid = acc['account_id']
+            meta = inputs.manifest(prepared, acc['username'], slug)
+            snap = str(self.store.run_dir(aid, rid) / 'package' / code_file)
+            templates[aid] = {
+                'source_name': prepared['source_name'], 'kind': prepared['kind'],
+                'sha256': prepared['sha256'], 'fingerprint': prepared['fingerprint'],
+                'timeout_seconds': prepared['timeout_seconds'], 'run_id': rid,
+                'expected_slug': slug, 'key': key, 'metadata': meta, 'snapshot': snap,
+            }
+        base = {'fingerprint': prepared['fingerprint'], 'run_id': rid, 'expected_slug': slug,
+                'key': key, 'by_account': templates}
+        return self.store.select_and_reserve(
+            compute, base, account_ref=account_ref, tag=tag, strategy=strategy,
+            exclude_accounts=exclude_accounts, submitted_by=submitted_by,
+            attempt_index=attempt_index, intent_group_id=intent_group_id, routing_mode=routing_mode,
+        )
 
     def submit(self, account, prepared, key=None):
         aid = account['account_id']
@@ -357,6 +547,134 @@ class Engine:
             },
             'errors': errors,
         }
+
+    def refresh_fleet(self, accounts, *, compute=None):
+        """Reconcile active holds across multiple accounts concurrently with isolated per-account deadlines."""
+        if len(accounts) <= 1:
+            return {acc['account_id']: self.refresh(acc, compute=compute) for acc in accounts}
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            futs = {pool.submit(self.refresh, acc, compute): acc['account_id'] for acc in accounts}
+            for fut, aid in futs.items():
+                try:
+                    results[aid] = fut.result()
+                except RunnerError as exc:
+                    results[aid] = [{'account_id': aid, 'run_id': None, 'code': exc.code,
+                                     'message': exc.message, 'exit_code': exc.exit_code}]
+        return results
+
+    def quota_fleet(self, accounts):
+        """Query GPU quota concurrently across multiple accounts with isolated error tolerance."""
+        def query_one(acc):
+            try:
+                return {'ok': True, 'data': self.quota(acc)}
+            except RunnerError as exc:
+                return {'ok': False, 'error': {'account_id': acc['account_id'], 'code': exc.code,
+                                               'message': exc.message, 'exit_code': exc.exit_code}}
+        if len(accounts) <= 1:
+            return {acc['account_id']: query_one(acc) for acc in accounts}
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            futs = {pool.submit(query_one, acc): acc['account_id'] for acc in accounts}
+            for fut, aid in futs.items():
+                results[aid] = fut.result()
+        return results
+
+    def download_fleet(self, runs, destination, *, kind='all', layout='flat', write_manifest=False):
+        """Download exact-version logs and output files across one or many accounts."""
+        if kind not in ('all', 'logs', 'files'):
+            raise RunnerError('INVALID_INPUT', 'Expected all, logs, or files.', 2)
+        if layout not in ('flat', 'by-account'):
+            raise RunnerError('INVALID_INPUT', 'Layout must be flat or by-account.', 2)
+        from .kaggle import prepare_download_root
+        base = prepare_download_root(destination)
+        adapters, accounts_by_id = {}, {}
+        downloads, errors = [], []
+        logs_ok = outputs_ok = files_ok = 0
+        stopped_accounts = {}
+
+        def get_account(aid):
+            if aid not in accounts_by_id:
+                accounts_by_id[aid] = self.store.account(aid)
+            return accounts_by_id[aid]
+
+        def get_adapter(aid):
+            if aid not in adapters:
+                adapters[aid] = self._adapter(get_account(aid))
+            return adapters[aid]
+
+        def fail(aid, rid, item_kind, exc):
+            errors.append({'account_id': aid, 'run_id': rid, 'kind': item_kind,
+                           'code': exc.code, 'message': exc.message, 'exit_code': exc.exit_code})
+            if exc.exit_code == 3 or exc.code in ('RATE_LIMIT', 'RATE_LIMITED'):
+                stopped_accounts[aid] = (exc.code, exc.exit_code)
+
+        for run in runs:
+            aid = run['account_id']
+            acc = get_account(aid)
+            rid = run['run_id']
+            alias = acc['alias']
+            sub_root = (base / alias) if layout == 'by-account' else base
+            item = {'run_id': rid, 'account_id': aid, 'account_alias': alias, 'username': acc['username'],
+                    'ref': run.get('ref'), 'version': run.get('version'), 'source_name': run.get('source_name'),
+                    'compute': run.get('compute'), 'submitted_by': run.get('submitted_by'),
+                    'logs': None, 'outputs': None}
+            if aid in stopped_accounts:
+                code, exit_code = stopped_accounts[aid]
+                errors.append({'account_id': aid, 'run_id': rid, 'kind': kind, 'code': code,
+                               'message': 'Skipped after auth or rate-limit failure.',
+                               'exit_code': exit_code, 'skipped': True})
+                downloads.append(item)
+                continue
+            try:
+                adapter = get_adapter(aid)
+            except RunnerError as exc:
+                fail(aid, rid, kind, exc)
+                downloads.append(item)
+                continue
+            if kind in ('all', 'logs'):
+                try:
+                    manifest = self.retrieve(acc, run, 'logs',
+                                             destination=sub_root / 'logs' / f'{rid}.log', _adapter=adapter)
+                    item['logs'] = manifest
+                    logs_ok += 1
+                except RunnerError as exc:
+                    fail(aid, rid, 'logs', exc)
+            if kind in ('all', 'files') and aid not in stopped_accounts:
+                try:
+                    manifest = self.retrieve(acc, run, 'output',
+                                             destination=sub_root / 'outputs' / rid, _adapter=adapter)
+                    item['outputs'] = manifest
+                    outputs_ok += 1
+                    files_payload = manifest.get('files', [])
+                    files_ok += len(files_payload['files']) if isinstance(files_payload, dict) else len(files_payload)
+                except RunnerError as exc:
+                    fail(aid, rid, 'files', exc)
+            downloads.append(item)
+
+        payload = {
+            'destination': str(base),
+            'output_type': kind,
+            'layout': layout,
+            'logs_dir': (str(base / 'logs') if layout == 'flat' else str(base)) if kind in ('all', 'logs') else None,
+            'outputs_dir': (str(base / 'outputs') if layout == 'flat' else str(base)) if kind in ('all', 'files') else None,
+            'downloads': downloads,
+            'summary': {
+                'requested': len(runs),
+                'logs_downloaded': logs_ok,
+                'outputs_downloaded': outputs_ok,
+                'files_downloaded': files_ok,
+                'failed': len(errors),
+            },
+            'errors': errors,
+        }
+        if write_manifest:
+            manifest_path = base / 'manifest.json'
+            manifest_data = {k: v for k, v in payload.items() if k != 'errors'}
+            manifest_data['errors'] = errors
+            manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding='utf-8')
+            payload['manifest_path'] = str(manifest_path)
+        return payload
 
     def recover(self, account, run, disposition=None, evidence=None, reason=None, evidence_at=None):
         self._owner(account, run)

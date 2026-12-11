@@ -1,6 +1,7 @@
 # Secrets and machine-local Kaggle state
 .env
 .env.*
+!.env.example
 kaggle.json
 /.kaggle-agent/
 # Preserve historical runtime data and keep downloaded workload outputs local.

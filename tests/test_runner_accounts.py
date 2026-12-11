@@ -150,7 +150,7 @@ class AccountIsolation(unittest.TestCase):
         self.assertEqual(len(set(refs)), self.N)
         self.assertTrue(all(r.startswith('env:') for r in refs))  # references only, never secrets
 
-    def test_v1_cli_exposes_only_the_first_configured_account(self):
+    def test_v2_cli_exposes_fleet_and_auto_routes_while_configure_preserves_conflict(self):
         foreign = self.submit(self.accounts[1], 'cpu')
         out = StringIO()
         with redirect_stdout(out):
@@ -158,12 +158,14 @@ class AccountIsolation(unittest.TestCase):
         data = json.loads(out.getvalue())
         self.assertEqual(code, 0)
         self.assertEqual(data['account']['account_id'], self.accounts[0]['account_id'])
-        self.assertEqual(len(data['accounts']), 1)
-        self.assertEqual(data['runs'], [])
+        self.assertEqual(len(data['accounts']), self.N)
+        self.assertEqual([r['run_id'] for r in data['runs']], [foreign['run_id']])
         out = StringIO()
         with redirect_stdout(out):
             code = main(['status', foreign['run_id'], '--cached', '--json'], root=self.root)
-        self.assertEqual((code, json.loads(out.getvalue())['reason_code']), (2, 'RUN_NOT_FOUND'))
+        status_data = json.loads(out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(status_data['run']['account_id'], self.accounts[1]['account_id'])
         out = StringIO()
         with redirect_stdout(out):
             code = main(['configure', '--owner', 'synthetic1', '--json'], root=self.root)

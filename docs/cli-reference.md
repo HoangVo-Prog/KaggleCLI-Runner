@@ -1,6 +1,6 @@
 # CLI Reference
 
-Authoritative contract for the `kgr` CLI (`KaggleCLI-Runner` v1.1.0), derived from `src/kaggle_runner/cli.py`. Run `kgr COMMAND --help` for built-in usage text.
+Authoritative contract for the `kgr` CLI (`KaggleCLI-Runner` v2.0.0), derived from `src/kaggle_runner/cli.py`. Run `kgr COMMAND --help` for built-in usage text.
 
 ## Invocation
 
@@ -17,7 +17,7 @@ python -m kaggle_runner COMMAND [ARGUMENTS] [--json]
 
 | Variable | Platform | Purpose |
 |---|---|---|
-| `KAGGLE_API_TOKEN` | Both | Bearer token for Kaggle API calls. Must be non-empty with no whitespace; else `TOKEN_REQUIRED` (exit `3`). |
+| `KAGGLE_API_TOKEN` | Both | Default bearer token (`env:KAGGLE_API_TOKEN`), or custom env vars referenced by `kgr account add --credential-ref env:VAR`. Must be non-empty with no whitespace; else `TOKEN_REQUIRED` (exit `3`). |
 | `LOCALAPPDATA` | Windows | Absolute base dir for state (`%LOCALAPPDATA%\KaggleCLI-Runner`). Missing/relative gives `STORAGE_ROOT` (exit `10`). |
 | `XDG_DATA_HOME`, `HOME` | Linux/POSIX | State lives in `$XDG_DATA_HOME/kaggle-cli-runner` (if set, must be absolute), else `$HOME/.local/share/kaggle-cli-runner`. |
 | `USERNAME`, `USER`, `LOGNAME` | Both | Operator identity for `recover --disposition` (falls back to OS account lookup, else `OPERATOR_UNKNOWN`). |
@@ -45,19 +45,23 @@ Reconciling inspection commands (`slots`, `report`, `list`, `status`, `refresh`)
 
 | Command | Credentials | Contacts Kaggle | Mutates local state | Creates Kaggle kernel |
 |---|---|---|---|---|
-| `configure` | no | no | yes (account, limits) | no |
+| `configure` | no | no | yes (primary account, limits) | no |
+| `account` | `add`/`check`/`rotate` | `add`/`check`/`rotate` | yes (registry, policies) | no |
+| `quota` | no | no | yes (member fair-share caps) | no |
 | `auth check` | yes | yes (`IntrospectToken`) | no | no |
 | `validate` | no | no | no | no |
-| `submit` | yes | yes (`SaveKernel`) | yes | **yes** (public, internet) |
+| `submit` | yes | yes (`SaveKernel`) | yes (auto-routed hold) | **yes** (public, internet) |
 | `slots` | if active runs / `--quota` | unless `--cached` | yes (observations, quota) | no |
 | `list` | no | no (always cached) | no | no |
 | `report` | if active runs | unless `--cached` | yes (observations) | no |
+| `stats` | if active runs | unless `--cached` | yes (observations) | no |
 | `status` | if run is active | unless `--cached` | yes (observations) | no |
-| `refresh` | if active runs | yes | yes (observations, phases) | no |
+| `refresh` | if active runs | yes (parallel fleet) | yes (observations, phases) | no |
 | `logs` | yes | yes | yes, with `--out` | no |
 | `output` | yes | yes (incl. signed download) | yes (files, manifest) | no |
 | `download` | if matching runs exist | if matching runs exist | yes (files, manifests) | no |
 | `recover` | for reconciliation | for reconciliation | yes (phases, fences, findings) | no |
+| `audit` | no | no (always cached) | no | no |
 
 No command cancels, deletes, edits, or automatically resubmits remote Kaggle kernels.
 
@@ -69,7 +73,32 @@ No command cancels, deletes, edits, or automatically resubmits remote Kaggle ker
 kgr configure --owner USERNAME [--cpu-limit N] [--gpu-limit N] [--json]
 ```
 
-Registers the single account (or updates its pool limits). `--owner` must match `[A-Za-z0-9_-]+`; changing to a different owner fails with `ACCOUNT_CONFLICT` (exit `5`). Limits are integers `0..5` (CPU, default `5`) and `0..2` (GPU, default `2`). Lowering a limit blocks new admissions and un-dispatched `RESERVED` runs above the limit without cancelling active runs.
+Registers the primary account (or updates its pool limits). `--owner` must match `[A-Za-z0-9_-]+`; changing to a different owner fails with `ACCOUNT_CONFLICT` (exit `5`). Limits are integers `0..5` (CPU, default `5`) and `0..2` (GPU, default `2`). Lowering a limit blocks new admissions and un-dispatched `RESERVED` runs above the limit without cancelling active runs.
+
+### `account`
+
+```text
+kgr account add --owner USERNAME --alias ALIAS [--credential-ref REF] [--cpu-limit N] [--gpu-limit N] [--priority N] [--tag TAG]... [--skip-verify] [--json]
+kgr account list [--cached] [--tag TAG] [--json]
+kgr account show IDENTIFIER [--cached] [--json]
+kgr account check [IDENTIFIER] [--all] [--json]
+kgr account update IDENTIFIER [--cpu-limit N] [--gpu-limit N] [--priority N] [--enable | --disable] [--add-tag TAG]... [--remove-tag TAG]... [--json]
+kgr account rotate IDENTIFIER --credential-ref REF [--skip-verify] [--json]
+kgr account drain IDENTIFIER --reason TEXT [--json]
+kgr account remove IDENTIFIER [--json]
+```
+
+Manages the multi-account pool. `IDENTIFIER` matches `account_id`, `alias`, or `username` (case-insensitively). `REF` must use `env:<VAR>`, `file:<ABS_PATH>` (`0600` on POSIX), or `keyring:<service>/<key>`. `remove` requires zero runs (`ACCOUNT_IN_USE` exit `5` otherwise); use `drain` or `update --disable` for accounts with history.
+
+### `quota`
+
+```text
+kgr quota set --member USER [--max-cpu N] [--max-gpu N] [--weekly-gpu-hours H] [--json]
+kgr quota list [--json]
+kgr quota remove --member USER [--json]
+```
+
+Configures per-member fair-share concurrency and 7-day GPU budget caps checked before `submit` admission (`MEMBER_QUOTA_EXCEEDED` / `MEMBER_QUOTA_EXHAUSTED`, exit `4`).
 
 ### `auth`
 
@@ -95,46 +124,28 @@ Offline validation of `.py` (UTF-8, valid Python syntax via `compile`) or `.ipyn
 ### `submit`
 
 ```text
-kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--json]
+kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--json]
 ```
 
-Validates input, then admits and dispatches **one** public, internet-enabled workload (`--key` max 200 non-empty chars; `--timeout-seconds` optional, omitted means Kaggle default).
-
-1. **Replay:** If `--key` already exists with matching `fingerprint`, returns the existing run with zero network calls (`KEY_CONFLICT` exit `5` if different).
-2. **GPU quota gate:** Confirmed exhaustion fails locally with `GPU_QUOTA_EXHAUSTED` (exit `4`) without network calls, except for one targeted recheck after `refresh_at`.
-3. **Auth & preflight:** Introspects token and reconciles outstanding runs in the target pool.
-4. **Reserve & dispatch:** Transactional SQLite reserve (backoff, quota, ambiguity, fence, local capacity, capacity gate), then single `SaveKernel` RPC with no retry.
-
-Exit `0` (`TRACKED`), `9` (`CONTRACT_MISMATCH`), `6` (`UNCERTAIN` — do **not** resubmit; run `kgr recover RUN_ID`), or non-zero refusal code. `run_id` and `run` are included whenever a run record exists.
+Validates input, checks global `--key` replay (`by_key_any`), and atomically selects an eligible account with free slots (unless `--account` is pinned). Dispatches **one** public, internet-enabled workload (`--timeout-seconds` optional). Safely fails over to another eligible account on pre-dispatch auth/throttle errors or definite `REJECTED` codes (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`) unless `--no-failover` or `--account` is set. Never fails over on `UNCERTAIN` (exit `6`).
 
 ### `slots`
 
 ```text
-kgr slots [--cached] [--quota] [--details] [--json]
+kgr slots [--cached] [--quota] [--account ALIAS] [--tag TAG] [--details] [--json]
 ```
 
-Displays `cpu`, `gpu`, `total`, `provider_throttle`, `gpu_quota`, and `accounts[]`.
+Displays fleet headroom (`fleet_cpu`, `fleet_gpu`, `fleet_total`, `eligible_accounts`, `total_gpu_remaining_seconds`, `earliest_gpu_refresh_at`), per-account `accounts[]` details, and backward-compatible top-level pool summaries. `--quota` queries `GetAcceleratorQuotaStatistics` concurrently across clean accounts.
 
-- Default: reconciles outstanding runs first (no quota RPC).
-- `--cached`: local ledger only, no token or network.
-- `--quota`: reconciles runs, then runs single-flight `GetAcceleratorQuotaStatistics` (incompatible with `--cached`; skipped if reconciliation errored). Adds `quota: {queried, observed_at}`.
-- `--details`: accepted for compatibility (details are always included).
-
-### `list`
+### `list`, `report`, and `stats`
 
 ```text
-kgr list [--compute {cpu,gpu}] [--since TIME] [--until TIME] [--limit N] [--cached] [--json]
+kgr list [--account ALIAS] [--tag TAG] [--submitted-by USER] [--compute {cpu,gpu}] [--phase PHASE] [--since TIME] [--until TIME] [--limit N] [--group-by {account,user,compute,tag,day}] [--format {text,json,csv,markdown}] [--cached] [--json]
+kgr report [--cached] [--account ALIAS] [--tag TAG] [--submitted-by USER] [--compute {cpu,gpu}] [--phase PHASE] [--since TIME] [--until TIME] [--limit N] [--group-by {account,user,compute,tag,day}] [--format {text,json,csv,markdown}] [--json]
+kgr stats [--cached] [--account ALIAS] [--tag TAG] [--submitted-by USER] [--compute {cpu,gpu}] [--since TIME] [--until TIME] [--group-by {account,user,compute,tag,day}] [--format {text,json,csv,markdown}] [--json]
 ```
 
-Always offline (equivalent to `report --cached`). `--limit` defaults to `10` (must be `>= 0`).
-
-### `report`
-
-```text
-kgr report [--cached] [--compute {cpu,gpu}] [--since TIME] [--until TIME] [--limit N] [--json]
-```
-
-Reconciles outstanding runs (unless `--cached`), then returns pool summaries, `runs[]` (newest first, up to `--limit`), `history_filters`, `matching_count`, `displayed_count`, and `history_counts` (`accepted_ever`, `mismatches`, and disjoint buckets `accepted_active`, `queued`, `running`, `completed`, `failed_execution`, `rejected`, `uncertain`, `reserved`, `dispatching`, `not_sent`, `operator_resolved`).
+`list` is always offline; `report` and `stats` reconcile active holds unless `--cached` is passed. `stats` defaults to `--group-by account` and `--limit 10000`. `--format csv` and `--format markdown` emit tabular output when `--json` is not passed.
 
 ### `status`
 
@@ -148,10 +159,10 @@ Reconciles (unless `--cached`) and displays one run by UUID or `--key`.
 ### `refresh`
 
 ```text
-kgr refresh [RUN_ID] [--json]
+kgr refresh [RUN_ID] [--account ALIAS] [--tag TAG] [--json]
 ```
 
-Reconciles all active/uncertain runs (oldest observation first) or a single `RUN_ID`. Bounded to 30 s per pass and 5 s per HTTP read; unreached runs return `skipped: true` with `REFRESH_DEADLINE`. Never queries GPU quota.
+Reconciles a specific `RUN_ID` (auto-routed to its owning account) or reconciles all matching accounts concurrently (`refresh_fleet`), bounded to 30 s per account pass and 5 s per HTTP read. Never queries GPU quota.
 
 ### `logs`
 
@@ -172,37 +183,36 @@ Downloads all output files for the run's exact version into a **new** directory 
 ### `download`
 
 ```text
-kgr download [RUN_ID ...] [--key KEY ...] [--type {all,logs,files}] --out DIRECTORY [--json]
-kgr download {--all | --compute {cpu,gpu} | --since TIME | --until TIME | --limit N} [--type {all,logs,files}] --out DIRECTORY [--json]
+kgr download [RUN_ID ...] [--key KEY ...] [--type {all,logs,files}] [--layout {flat,by-account}] [--manifest] --out DIRECTORY [--json]
+kgr download {--all | --account ALIAS | --tag TAG | --submitted-by USER | --compute {cpu,gpu} | --since TIME | --until TIME | --limit N} [--type {all,logs,files}] [--layout {flat,by-account}] [--manifest] --out DIRECTORY [--json]
 ```
 
-Downloads exact-version artifacts for one or more runs into two cleanly separated subdirectories under `--out`:
+Downloads exact-version artifacts across one or multiple accounts into separated subdirectories under `--out`:
 
-- `logs/<run-id>.log`: execution log files (when `--type` is `all` or `logs`).
-- `outputs/<run-id>/...`: kernel output files (when `--type` is `all` or `files`).
+- `--layout flat` (default): `logs/<run-id>.log` and `outputs/<run-id>/...`
+- `--layout by-account`: `<alias>/logs/<run-id>.log` and `<alias>/outputs/<run-id>/...`
+- `--manifest`: writes `<out>/manifest.json` linking every file/SHA-256 to `account_alias`, `username`, `ref`, `version`, and `submitted_by`.
 
-| Option | Default | Meaning |
-|---|---|---|
-| `RUN_ID ...`, `--key KEY` | — | Explicit run(s) to download (repeatable; mutually exclusive with history filters) |
-| `--all` | false | Select attributed runs from history (default `--limit 10000`) |
-| `--compute`, `--since`, `--until`, `--limit` | none / `10` | Filter attributed runs from local history (same semantics as `report`) |
-| `--type` | `all` | `all` (both `logs/` and `outputs/`), `logs` (`logs/` only), or `files` (`outputs/` only) |
-| `--out` | required | Base output directory (created if missing; per-run targets still enforce `FRESH_DESTINATION_REQUIRED`) |
-
-Output includes `destination`, `output_type`, `logs_dir`, `outputs_dir`, `downloads[]`, `summary` (`requested`, `logs_downloaded`, `outputs_downloaded`, `files_downloaded`, `failed`), `partial`, and `errors`. Auth or `RATE_LIMIT` errors stop remaining downloads in the batch and report skipped runs in `errors`.
+Auth or `RATE_LIMIT` errors stop remaining downloads only for the affected account.
 
 ### `recover`
 
 ```text
 kgr recover RUN_ID [--json]
 kgr recover RUN_ID --disposition {ended-in-ui,not-submitted,pool-drained} --evidence-at TIME --evidence TEXT --reason TEXT [--json]
-kgr recover --pause {cpu,gpu} --reason TEXT [--json]
-kgr recover --resume {cpu,gpu} --fenced-at TIME --evidence-at TIME --evidence TEXT [--reason TEXT] [--json]
+kgr recover --pause {cpu,gpu,all} [--account ALIAS | --all-accounts] --reason TEXT [--json]
+kgr recover --resume {cpu,gpu,all} [--account ALIAS | --all-accounts] --fenced-at TIME --evidence-at TIME --evidence TEXT [--reason TEXT] [--json]
 ```
 
-- **`recover RUN_ID`**: Reconciles once and returns `recovery` (exits `0` even if reconciliation sets `read_error`; inspect `recovery.phase` and `recovery.read_error`). For `UNCERTAIN` runs, verifies exact `v1` slug, settings, and source via `GetKernel`.
-- **`--disposition`**: Releases a stranded hold only when reconciliation in the same command **failed** at the current revision, `--evidence-at` is dated after creation/observation/fence (and not in the future), and pool-fence rules are met (`QUEUED`/`RUNNING` requires pool fenced; `pool-drained` requires fenced pool with no other healthy active runs).
-- **`--pause` / `--resume`**: Fences a pool against new admissions (`paused` timestamp returned as `fenced_at`), and resumes only when `--fenced-at` matches, drainage evidence is dated after the fence, and `held == 0`.
+`RUN_ID` auto-routes to its owning account. `--pause` and `--resume` support single-account or `--all-accounts` and `all` (`cpu` + `gpu`) pools using a shared batch `fenced_at` timestamp.
+
+### `audit`
+
+```text
+kgr audit [--account ALIAS] [--event EVENT] [--run-id RUN_ID] [--since TIME] [--until TIME] [--limit N] [--json]
+```
+
+Queries ledger audit events (`ROUTING_SELECTED`, `ROUTING_FAILOVER`, `CREDENTIAL_UNHEALTHY`, `PROVIDER_RATE_LIMIT`, `GPU_QUOTA_EXHAUSTED`, `FENCED`, `RESUMED`, `OPERATOR_FINDING`, `ACCOUNT_ADDED`, `ACCOUNT_ROTATED`, `ACCOUNT_DRAINED`) without exposing credentials.
 
 ## Run, pool, and quota fields
 

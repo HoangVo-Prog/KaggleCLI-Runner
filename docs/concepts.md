@@ -54,9 +54,12 @@ If a network timeout, malformed reply, or process crash leaves a run in `UNCERTA
 - Run `kgr recover <run_id>` (or `kgr refresh`). `kgr` reads `GetKernel` (latest and `v1`) and confirms `currentVersionNumber == 1`, exact slug, identical readable metadata (`datasetDataSources`, `modelDataSources`, `machineShape`, privacy, GPU, internet), and identical normalized source.
 - Only if `GetKernel` itself fails and you have dated external evidence (such as inspecting the Kaggle UI) should you use `kgr recover <run_id> --disposition {ended-in-ui|not-submitted|pool-drained}`.
 
-## 4. Independent resource pools (CPU & GPU)
+## 4. Independent resource pools & multi-account routing
 
-- **Default limits:** **5 CPU holds** and **2 GPU holds** per account (configurable down to `0` via `kgr configure`). `total` is informational only — CPU and GPU never share or block each other's capacity.
+- **Default limits:** **5 CPU holds** and **2 GPU holds** per account (configurable down to `0`). CPU and GPU pools are independent.
+- **Dynamic slot routing (`v2.0`):** When multiple accounts are registered via `kgr account add`, unpinned `kgr submit` filters enabled, unfenced, unthrottled, non-exhausted accounts with `local_free > 0`, ranks them by strategy (`balanced`, `pack`, or `least-used`), and atomically reserves a hold (`select_and_reserve`).
+- **Deterministic failover:** If an account fails pre-dispatch auth/throttle or Kaggle returns a definite `REJECTED` (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`), `kgr` fails over to the next eligible account. `kgr` **never** fails over on `UNCERTAIN` (exit `6`) to avoid creating duplicate remote kernels.
+- **Member fair-share quotas:** `kgr quota set` caps active holds and 7-day GPU budget per `submitted_by` user across the fleet.
 - **No external visibility:** `kgr` only counts runs submitted through its own ledger; Kaggle notebooks started from the web UI or another machine are invisible to local capacity checks.
 - **Provider capacity feedback:** If `SaveKernel` rejects a workload with `Maximum batch CPU|GPU session count of N reached`, that pool enters a **capacity gate** (`gated = true`, minimum 60 s cooldown), allowing only a single `trial` submission after `retry_at` until a send succeeds.
 - **Pool fencing:** Operators can pause new reservations/dispatches in a single pool via `kgr recover --pause <pool> --reason ...` and unpause with `--resume` only after all holds drain (`held == 0`).

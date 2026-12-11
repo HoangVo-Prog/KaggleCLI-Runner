@@ -20,6 +20,7 @@ import tempfile
 import time
 from uuid import UUID, uuid4
 
+from .credentials import validate_credential_ref
 from .errors import RunnerError
 
 
@@ -44,14 +45,19 @@ def _storage_io():
 HOLD = "('RESERVED','DISPATCHING','UNCERTAIN','TRACKED')"
 MAX = {'cpu': 5, 'gpu': 2}
 QUOTA_FRESH_SECONDS = 300  # cached GPU quota observation age reported as fresh
+SCHEMA_VERSION = 2
 SCHEMA = f"""
 CREATE TABLE installation(id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, layout INTEGER NOT NULL);
 CREATE TABLE accounts(account_id TEXT PRIMARY KEY, username TEXT NOT NULL, canonical TEXT UNIQUE NOT NULL,
- credential_ref TEXT NOT NULL DEFAULT 'env:KAGGLE_API_TOKEN');
+ credential_ref TEXT NOT NULL DEFAULT 'env:KAGGLE_API_TOKEN',
+ alias TEXT, enabled INTEGER NOT NULL DEFAULT 1, draining INTEGER NOT NULL DEFAULT 0,
+ priority INTEGER NOT NULL DEFAULT 100, tags TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE runs(run_id TEXT PRIMARY KEY NOT NULL, account_id TEXT NOT NULL, compute TEXT NOT NULL,
  fingerprint TEXT NOT NULL, key TEXT, expected_slug TEXT NOT NULL, created_at TEXT NOT NULL,
  phase TEXT NOT NULL CHECK(phase IN ('RESERVED','DISPATCHING','UNCERTAIN','TRACKED','NOT_SENT','REJECTED','FINISHED','OPERATOR_RESOLVED')),
  revision INTEGER NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL,
+ routing_mode TEXT NOT NULL DEFAULT 'auto', attempt_index INTEGER NOT NULL DEFAULT 1,
+ submitted_by TEXT, intent_group_id TEXT,
  UNIQUE(account_id,run_id), UNIQUE(account_id,compute,run_id), UNIQUE(account_id,expected_slug), UNIQUE(account_id,key),
  FOREIGN KEY(account_id,compute) REFERENCES pools(account_id,compute));
 CREATE TABLE pools(account_id TEXT NOT NULL REFERENCES accounts(account_id), compute TEXT NOT NULL,
@@ -65,10 +71,13 @@ CREATE TABLE events(sequence INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFER
  FOREIGN KEY(account_id,run_id) REFERENCES runs(account_id,run_id),
  FOREIGN KEY(account_id,compute) REFERENCES pools(account_id,compute),
  FOREIGN KEY(account_id,compute,run_id) REFERENCES runs(account_id,compute,run_id));
+CREATE TABLE member_quotas(member TEXT PRIMARY KEY, max_cpu_holds INTEGER, max_gpu_holds INTEGER, weekly_gpu_seconds REAL);
 CREATE TRIGGER stable_run_identity BEFORE UPDATE OF run_id,account_id,compute,fingerprint,key,expected_slug,created_at ON runs
 BEGIN SELECT RAISE(ABORT,'immutable run identity'); END;
 CREATE TRIGGER stable_account_identity BEFORE UPDATE OF account_id,canonical ON accounts
 BEGIN SELECT RAISE(ABORT,'immutable account identity'); END;
+CREATE UNIQUE INDEX idx_accounts_alias ON accounts(alias) WHERE alias IS NOT NULL;
+CREATE INDEX idx_runs_key ON runs(key) WHERE key IS NOT NULL;
 CREATE INDEX active ON runs(account_id,compute,phase,run_id) WHERE phase IN {HOLD};
 CREATE INDEX ambiguity ON runs(account_id,fingerprint,phase);
 CREATE INDEX history ON runs(account_id,created_at DESC,run_id DESC);
@@ -160,14 +169,47 @@ class Store:
                     os.fsync(f.fileno())
                 with self._connection(create=True) as db:
                     db.executescript('BEGIN IMMEDIATE;' + SCHEMA)
-                    db.execute('INSERT INTO installation VALUES(?,1,1)', (self.identity,))
+                    db.execute('INSERT INTO installation VALUES(?,?,1)', (self.identity, SCHEMA_VERSION))
                     db.commit()
             else:
                 if not self.db_path.is_file() or not marker.is_file():
                     raise RunnerError('STORAGE_INTEGRITY', 'Missing installation marker or ledger.', 10)
                 self.identity = marker.read_text(encoding='ascii')
-                with self._tx():
-                    pass
+                with self._connection() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    inst = db.execute('SELECT schema_version, layout FROM installation WHERE id=?', (self.identity,)).fetchone()
+                    if not inst or inst['layout'] != 1 or inst['schema_version'] not in (1, SCHEMA_VERSION):
+                        raise RunnerError('STORAGE_INTEGRITY', 'Installation identity or version mismatch.', 10)
+                    if inst['schema_version'] == 1:
+                        self._migrate_v1_to_v2(db)
+                    db.commit()
+
+    @staticmethod
+    def _migrate_v1_to_v2(db):
+        acct_cols = {r['name'] for r in db.execute('PRAGMA table_info(accounts)').fetchall()}
+        for col, ddl in [
+            ('alias', 'ALTER TABLE accounts ADD COLUMN alias TEXT'),
+            ('enabled', 'ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1'),
+            ('draining', 'ALTER TABLE accounts ADD COLUMN draining INTEGER NOT NULL DEFAULT 0'),
+            ('priority', 'ALTER TABLE accounts ADD COLUMN priority INTEGER NOT NULL DEFAULT 100'),
+            ('tags', "ALTER TABLE accounts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"),
+        ]:
+            if col not in acct_cols:
+                db.execute(ddl)
+        db.execute('UPDATE accounts SET alias = canonical WHERE alias IS NULL')
+        run_cols = {r['name'] for r in db.execute('PRAGMA table_info(runs)').fetchall()}
+        for col, ddl in [
+            ('routing_mode', "ALTER TABLE runs ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'auto'"),
+            ('attempt_index', 'ALTER TABLE runs ADD COLUMN attempt_index INTEGER NOT NULL DEFAULT 1'),
+            ('submitted_by', 'ALTER TABLE runs ADD COLUMN submitted_by TEXT'),
+            ('intent_group_id', 'ALTER TABLE runs ADD COLUMN intent_group_id TEXT'),
+        ]:
+            if col not in run_cols:
+                db.execute(ddl)
+        db.execute('CREATE TABLE IF NOT EXISTS member_quotas(member TEXT PRIMARY KEY, max_cpu_holds INTEGER, max_gpu_holds INTEGER, weekly_gpu_seconds REAL)')
+        db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_alias ON accounts(alias) WHERE alias IS NOT NULL')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_runs_key ON runs(key) WHERE key IS NOT NULL')
+        db.execute('UPDATE installation SET schema_version=?', (SCHEMA_VERSION,))
 
     @contextmanager
     def _connection(self, create=False):
@@ -191,7 +233,7 @@ class Store:
     def _tx(self, write=False):
         with self._connection() as db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-            if not db.execute('SELECT 1 FROM installation WHERE id=? AND schema_version=1 AND layout=1', (self.identity,)).fetchone():
+            if not db.execute('SELECT 1 FROM installation WHERE id=? AND schema_version=? AND layout=1', (self.identity, SCHEMA_VERSION)).fetchone():
                 raise RunnerError('STORAGE_INTEGRITY', 'Installation identity or version mismatch.', 10)
             yield db
             db.commit()
@@ -338,16 +380,57 @@ class Store:
             db.execute("INSERT INTO events(account_id,at,change,evidence) VALUES(?,?,'PROVIDER_RATE_LIMIT',?)",
                        (account_id, observed, until))
 
+    @staticmethod
+    def _decode_account(row):
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            tags = json.loads(d.get('tags') or '[]')
+            if not isinstance(tags, list):
+                tags = []
+        except (TypeError, ValueError):
+            tags = []
+        d['tags'] = [str(t) for t in tags]
+        d['enabled'] = bool(d.get('enabled', 1))
+        d['draining'] = bool(d.get('draining', 0))
+        d['alias'] = d.get('alias') or d.get('canonical')
+        d['priority'] = int(d.get('priority') if d.get('priority') is not None else 100)
+        d.pop('canonical', None)
+        return d
+
+    @staticmethod
+    def _norm_tags(tags):
+        if not tags:
+            return []
+        seen, out = set(), []
+        for t in tags:
+            if not isinstance(t, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', t):
+                raise RunnerError('INVALID_INPUT', 'Invalid account tag.', 2)
+            low = t.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(low)
+        return sorted(out)
+
+    @staticmethod
+    def _validate_alias(alias):
+        if not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', alias):
+            raise RunnerError('INVALID_INPUT', 'Invalid account alias.', 2)
+        return alias.lower()
+
     def configure(self, owner, cpu_limit=None, gpu_limit=None):
         if not isinstance(owner,str) or not re.fullmatch(r'[A-Za-z0-9_-]+', owner):
             raise RunnerError('INVALID_OWNER','Invalid Kaggle username.',2)
         with self._tx(True) as db:
-            row = db.execute('SELECT account_id,username,canonical FROM accounts ORDER BY rowid LIMIT 1').fetchone()
+            row = db.execute('SELECT * FROM accounts ORDER BY rowid LIMIT 1').fetchone()
             if row and row['canonical'] != owner.lower():
                 raise RunnerError('ACCOUNT_CONFLICT','A different account is registered.',5)
             a = row['account_id'] if row else str(uuid4())
             if not row:
-                db.execute('INSERT INTO accounts(account_id,username,canonical) VALUES(?,?,?)',(a,owner,owner.lower()))
+                db.execute('INSERT INTO accounts(account_id,username,canonical,alias) VALUES(?,?,?,?)',(a,owner,owner.lower(),owner.lower()))
+            elif not row['alias']:
+                db.execute('UPDATE accounts SET alias=? WHERE account_id=?', (owner.lower(), a))
             for c, n in [('cpu',cpu_limit),('gpu',gpu_limit)]:
                 if n is not None and (type(n) is not int or not 0 <= n <= MAX[c]):
                     raise RunnerError('INVALID_LIMIT',f'Invalid {c} limit.',2)
@@ -356,23 +439,182 @@ class Store:
                 elif n is not None:
                     db.execute('UPDATE pools SET budget=? WHERE account_id=? AND compute=?',(n,a,c))
             self._event(db,a,'CONFIGURE')
-            return {'account_id':a,'username':row['username'] if row else owner}
+            return self._decode_account(db.execute('SELECT * FROM accounts WHERE account_id=?', (a,)).fetchone())
 
-    def account(self):
+    def add_account(self, owner, alias, credential_ref='env:KAGGLE_API_TOKEN', *, cpu_limit=None, gpu_limit=None, priority=100, tags=None):
+        if not isinstance(owner, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', owner):
+            raise RunnerError('INVALID_OWNER', 'Invalid Kaggle username.', 2)
+        alias_norm = self._validate_alias(alias)
+        cred_ref = validate_credential_ref(credential_ref)
+        if type(priority) is not int:
+            raise RunnerError('INVALID_INPUT', 'Priority must be an integer.', 2)
+        norm_tags = self._norm_tags(tags)
+        for c, n in [('cpu', cpu_limit), ('gpu', gpu_limit)]:
+            if n is not None and (type(n) is not int or not 0 <= n <= MAX[c]):
+                raise RunnerError('INVALID_LIMIT', f'Invalid {c} limit.', 2)
+        with self._tx(True) as db:
+            if db.execute('SELECT 1 FROM accounts WHERE canonical=?', (owner.lower(),)).fetchone():
+                raise RunnerError('ACCOUNT_CONFLICT', 'Account username is already registered.', 5)
+            if db.execute('SELECT 1 FROM accounts WHERE alias=?', (alias_norm,)).fetchone():
+                raise RunnerError('ACCOUNT_CONFLICT', 'Account alias is already registered.', 5)
+            aid = str(uuid4())
+            db.execute('INSERT INTO accounts(account_id,username,canonical,credential_ref,alias,enabled,draining,priority,tags) VALUES(?,?,?,?,?,1,0,?,?)',
+                       (aid, owner, owner.lower(), cred_ref, alias_norm, priority, json.dumps(norm_tags)))
+            for c, n in [('cpu', cpu_limit), ('gpu', gpu_limit)]:
+                db.execute('INSERT INTO pools(account_id,compute,budget) VALUES(?,?,?)', (aid, c, MAX[c] if n is None else n))
+            self._event(db, aid, 'ACCOUNT_ADDED', evidence=json.dumps({'alias': alias_norm, 'credential_ref': cred_ref}))
+            return self._decode_account(db.execute('SELECT * FROM accounts WHERE account_id=?', (aid,)).fetchone())
+
+    def accounts(self, *, enabled_only=False, tag=None):
+        tag_norm = tag.lower() if isinstance(tag, str) else None
         with self._tx() as db:
-            # V1 exposes exactly the first configured production account. Any other
-            # account rows (synthetic scalability fixtures) are unreachable via the CLI.
-            row = db.execute('SELECT account_id,username FROM accounts ORDER BY rowid LIMIT 1').fetchone()
+            sql = 'SELECT * FROM accounts'
+            if enabled_only:
+                sql += ' WHERE enabled=1 AND draining=0'
+            sql += ' ORDER BY priority DESC, rowid ASC'
+            rows = [self._decode_account(r) for r in db.execute(sql).fetchall()]
+            if tag_norm:
+                rows = [r for r in rows if tag_norm in r['tags']]
+            return rows
+
+    def _find_account(self, db, identifier):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise RunnerError('ACCOUNT_NOT_FOUND', 'Unknown account identifier.', 2)
+        ident = identifier.strip()
+        row = db.execute('SELECT * FROM accounts WHERE account_id=? OR alias=? OR canonical=?',
+                         (ident, ident.lower(), ident.lower())).fetchone()
+        if not row:
+            raise RunnerError('ACCOUNT_NOT_FOUND', f'Unknown account: {ident}.', 2)
+        return self._decode_account(row)
+
+    def account_by_ref(self, identifier):
+        with self._tx() as db:
+            return self._find_account(db, identifier)
+
+    def account(self, account_id=None):
+        with self._tx() as db:
+            if account_id is not None:
+                return self._find_account(db, account_id)
+            row = db.execute('SELECT * FROM accounts ORDER BY rowid LIMIT 1').fetchone()
             if not row:
                 raise RunnerError('NOT_CONFIGURED','Configure an account first.',2)
-            return dict(row)
+            return self._decode_account(row)
+
+    def update_account(self, identifier, *, cpu_limit=None, gpu_limit=None, priority=None, enabled=None, draining=None, add_tags=None, remove_tags=None):
+        with self._tx(True) as db:
+            acc = self._find_account(db, identifier)
+            aid = acc['account_id']
+            for c, n in [('cpu', cpu_limit), ('gpu', gpu_limit)]:
+                if n is not None:
+                    if type(n) is not int or not 0 <= n <= MAX[c]:
+                        raise RunnerError('INVALID_LIMIT', f'Invalid {c} limit.', 2)
+                    db.execute('UPDATE pools SET budget=? WHERE account_id=? AND compute=?', (n, aid, c))
+            fields, params = [], []
+            if priority is not None:
+                if type(priority) is not int:
+                    raise RunnerError('INVALID_INPUT', 'Priority must be an integer.', 2)
+                fields.append('priority=?'); params.append(priority)
+            if enabled is not None:
+                fields.append('enabled=?'); params.append(1 if enabled else 0)
+            if draining is not None:
+                fields.append('draining=?'); params.append(1 if draining else 0)
+            tags = set(acc['tags'])
+            if add_tags:
+                tags.update(self._norm_tags(add_tags))
+            if remove_tags:
+                tags.difference_update(t.lower() for t in remove_tags)
+            if add_tags or remove_tags:
+                fields.append('tags=?'); params.append(json.dumps(sorted(tags)))
+            if fields:
+                db.execute(f"UPDATE accounts SET {','.join(fields)} WHERE account_id=?", (*params, aid))
+            self._event(db, aid, 'ACCOUNT_UPDATED')
+            return self._find_account(db, aid)
+
+    def rotate_account(self, identifier, credential_ref):
+        cred_ref = validate_credential_ref(credential_ref)
+        with self._tx(True) as db:
+            acc = self._find_account(db, identifier)
+            aid = acc['account_id']
+            db.execute('UPDATE accounts SET credential_ref=? WHERE account_id=?', (cred_ref, aid))
+            self._event(db, aid, 'ACCOUNT_ROTATED', evidence=json.dumps({'credential_ref': cred_ref}))
+            return self._find_account(db, aid)
+
+    def drain_account(self, identifier, reason='manual drain'):
+        if not isinstance(reason, str) or not reason.strip():
+            raise RunnerError('EVIDENCE_REQUIRED', 'Drain requires a reason.', 2)
+        with self._tx(True) as db:
+            acc = self._find_account(db, identifier)
+            aid = acc['account_id']
+            t = now()
+            db.execute('UPDATE accounts SET draining=1 WHERE account_id=?', (aid,))
+            db.execute('UPDATE pools SET paused=coalesce(paused, ?), generation=generation+1, trial=NULL WHERE account_id=?', (t, aid))
+            self._event(db, aid, 'ACCOUNT_DRAINED', evidence=reason.strip())
+            return self._find_account(db, aid)
+
+    def remove_account(self, identifier):
+        with self._tx(True) as db:
+            acc = self._find_account(db, identifier)
+            aid = acc['account_id']
+            if db.execute('SELECT 1 FROM runs WHERE account_id=? LIMIT 1', (aid,)).fetchone():
+                raise RunnerError('ACCOUNT_IN_USE', 'Account has historical or active runs; disable or drain it instead.', 5)
+            db.execute('DELETE FROM events WHERE account_id=?', (aid,))
+            db.execute('DELETE FROM pools WHERE account_id=?', (aid,))
+            db.execute('DELETE FROM accounts WHERE account_id=?', (aid,))
+            return acc
+
+    def set_member_quota(self, member, *, max_cpu_holds=None, max_gpu_holds=None, weekly_gpu_seconds=None):
+        if not isinstance(member, str) or not member.strip():
+            raise RunnerError('INVALID_INPUT', 'Member name is required.', 2)
+        for v in (max_cpu_holds, max_gpu_holds):
+            if v is not None and (type(v) is not int or v < 0):
+                raise RunnerError('INVALID_INPUT', 'Hold cap must be a non-negative integer.', 2)
+        if weekly_gpu_seconds is not None and (isinstance(weekly_gpu_seconds, bool) or not isinstance(weekly_gpu_seconds, (int, float)) or weekly_gpu_seconds < 0):
+            raise RunnerError('INVALID_INPUT', 'Weekly GPU seconds must be non-negative.', 2)
+        m = member.strip()
+        with self._tx(True) as db:
+            db.execute('INSERT INTO member_quotas(member,max_cpu_holds,max_gpu_holds,weekly_gpu_seconds) VALUES(?,?,?,?) '
+                       'ON CONFLICT(member) DO UPDATE SET max_cpu_holds=excluded.max_cpu_holds, max_gpu_holds=excluded.max_gpu_holds, weekly_gpu_seconds=excluded.weekly_gpu_seconds',
+                       (m, max_cpu_holds, max_gpu_holds, float(weekly_gpu_seconds) if weekly_gpu_seconds is not None else None))
+            return dict(db.execute('SELECT * FROM member_quotas WHERE member=?', (m,)).fetchone())
+
+    def list_member_quotas(self):
+        with self._tx() as db:
+            return [dict(r) for r in db.execute('SELECT * FROM member_quotas ORDER BY member').fetchall()]
+
+    def remove_member_quota(self, member):
+        with self._tx(True) as db:
+            cur = db.execute('DELETE FROM member_quotas WHERE member=?', (member.strip(),))
+            if not cur.rowcount:
+                raise RunnerError('NOT_FOUND', f'No quota policy for member {member}.', 2)
+            return {'member': member.strip(), 'removed': True}
+
+    def _check_member_quota(self, db, member, compute):
+        if not member:
+            return
+        q = db.execute('SELECT * FROM member_quotas WHERE member=?', (member,)).fetchone()
+        if not q:
+            return
+        held = db.execute(f"SELECT count(*) FROM runs WHERE submitted_by=? AND compute=? AND phase IN {HOLD}", (member, compute)).fetchone()[0]
+        cap = q['max_cpu_holds'] if compute == 'cpu' else q['max_gpu_holds']
+        if cap is not None and held >= cap:
+            raise RunnerError('MEMBER_QUOTA_EXCEEDED', f'Member {member} reached {compute.upper()} hold limit ({cap}).', 4)
+        if compute == 'gpu' and q['weekly_gpu_seconds'] is not None:
+            week_ago = utc(datetime.fromisoformat(now()) - timedelta(days=7))
+            used = db.execute(
+                "SELECT coalesce(sum(coalesce(json_extract(payload,'$.timeout_seconds'), 3600)), 0) "
+                "FROM runs WHERE submitted_by=? AND compute='gpu' AND phase IN ('RESERVED','DISPATCHING','UNCERTAIN','TRACKED','FINISHED') AND created_at >= ?",
+                (member, week_ago)).fetchone()[0]
+            if used >= q['weekly_gpu_seconds']:
+                raise RunnerError('MEMBER_QUOTA_EXHAUSTED', f'Member {member} exhausted weekly GPU budget.', 4)
 
     def run_dir(self, account_id, run_id):
         return self.root / 'runs' / uuid_text(account_id) / uuid_text(run_id)
 
     @contextmanager
     def sender_lock(self, account_id, run_id):
-        path = self.run_dir(account_id,run_id) / 'dispatch.lock'
+        if account_id is not None:
+            uuid_text(account_id)
+        path = self.root / 'locks' / ('dispatch-' + uuid_text(run_id) + '.lock')
         with _storage_io():
             _no_links(path)
             with filelock(path):
@@ -475,6 +717,12 @@ class Store:
         with self._tx() as db:
             return self._decode(db.execute('SELECT * FROM runs WHERE account_id=? AND key=?',(account_id,key)).fetchone())
 
+    def by_key_any(self, key):
+        with self._tx() as db:
+            return self._decode(db.execute(
+                "SELECT * FROM runs WHERE key=? ORDER BY CASE WHEN phase='REJECTED' THEN 1 ELSE 0 END, created_at DESC, rowid DESC LIMIT 1",
+                (key,)).fetchone())
+
     @staticmethod
     def _pool(db,a,c):
         p = db.execute('SELECT * FROM pools WHERE account_id=? AND compute=?',(a,c)).fetchone()
@@ -510,35 +758,45 @@ class Store:
             return self._slots(db,account_id)
 
     def reserve(self, account_id, run):
-        a = account_id; c = run['compute']; rid = uuid_text(run['run_id']); fp = run['fingerprint']
         with self._tx(True) as db:
-            p = self._pool(db,a,c)
+            return self._reserve_tx(db, account_id, run)
+
+    def _reserve_tx(self, db, account_id, run):
+        a = account_id; c = run['compute']; rid = uuid_text(run['run_id']); fp = run['fingerprint']
+        p = self._pool(db,a,c)
+        if run.get('key') is not None:
             existing = self._decode(db.execute('SELECT * FROM runs WHERE account_id=? AND key=?',(a,run.get('key'))).fetchone())
             if existing:
                 if existing['fingerprint'] != fp:
                     raise RunnerError('KEY_CONFLICT','Key belongs to a different intent.',5)
                 return existing
-            self._check_provider(db, a)
-            if c == 'gpu':
-                self._check_gpu_quota(db, a)  # same transaction as the slot decision
-            self._ambiguous(db,a,fp,rid)
-            if p['paused']:
-                raise RunnerError('POOL_PAUSED','Pool is fenced.',5)
-            if not self._pool_slots(db,a,c)['local_free']:
-                raise RunnerError('LOCAL_CAPACITY','No local headroom.',4)
-            t = now(); gen = p['generation']
-            if p['gated']:
-                if p['trial'] or p['retry_at'] > t:
-                    raise RunnerError('CAPACITY_GATE','Pool capacity gate is closed.',4)
-                gen += 1
-            payload = {k:run[k] for k in ('source_name','sha256','metadata','timeout_seconds','kind','adapter_version','shape') if k in run}
-            payload.update(snapshot=str(run['snapshot']), username=db.execute('SELECT username FROM accounts WHERE account_id=?',(a,)).fetchone()[0],
-                           ref=None,url=None,version=None,kernel_id=None,status=None,observed_at=None,read_error=None,accepted_at=None,mismatch=None,code=None)
-            db.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?,?,?)',(rid,a,c,fp,run.get('key'),run['expected_slug'],t,'RESERVED',0,gen,json.dumps(payload)))
-            if p['gated']:
-                db.execute('UPDATE pools SET trial=?,generation=? WHERE account_id=? AND compute=?',(rid,gen,a,c))
-            self._event(db,a,'RESERVED',c,rid)
-            return self._run(db,a,rid)
+        self._check_provider(db, a)
+        if c == 'gpu':
+            self._check_gpu_quota(db, a)  # same transaction as the slot decision
+        self._ambiguous(db,a,fp,rid)
+        if p['paused']:
+            raise RunnerError('POOL_PAUSED','Pool is fenced.',5)
+        if not self._pool_slots(db,a,c)['local_free']:
+            raise RunnerError('LOCAL_CAPACITY','No local headroom.',4)
+        self._check_member_quota(db, run.get('submitted_by'), c)
+        t = now(); gen = p['generation']
+        if p['gated']:
+            if p['trial'] or p['retry_at'] > t:
+                raise RunnerError('CAPACITY_GATE','Pool capacity gate is closed.',4)
+            gen += 1
+        payload = {k:run[k] for k in ('source_name','sha256','metadata','timeout_seconds','kind','adapter_version','shape') if k in run}
+        acc_row = db.execute('SELECT username, alias, canonical FROM accounts WHERE account_id=?', (a,)).fetchone()
+        payload.update(snapshot=str(run['snapshot']), username=acc_row['username'],
+                       account_alias=acc_row['alias'] or acc_row['canonical'],
+                       ref=None,url=None,version=None,kernel_id=None,status=None,observed_at=None,read_error=None,accepted_at=None,mismatch=None,code=None)
+        db.execute('INSERT INTO runs(run_id,account_id,compute,fingerprint,key,expected_slug,created_at,phase,revision,generation,payload,routing_mode,attempt_index,submitted_by,intent_group_id) '
+                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (rid,a,c,fp,run.get('key'),run['expected_slug'],t,'RESERVED',0,gen,json.dumps(payload),
+                    run.get('routing_mode','auto'), run.get('attempt_index',1), run.get('submitted_by'), run.get('intent_group_id')))
+        if p['gated']:
+            db.execute('UPDATE pools SET trial=?,generation=? WHERE account_id=? AND compute=?',(rid,gen,a,c))
+        self._event(db,a,'RESERVED',c,rid)
+        return self._run(db,a,rid)
 
     def _change(self,db,r,phase,**fields):
         args = (r['account_id'],r['run_id'],r['revision'])
@@ -662,12 +920,12 @@ class Store:
         result=self.report(account_id,since,until,compute,limit)
         return result['runs'],result['history_counts']
 
-    def fence(self,account_id,compute,reason):
+    def fence(self,account_id,compute,reason,*,at=None):
         """Deny new reservations/claims; return UTC fence timestamp for audited resume."""
         if not reason.strip():
             raise RunnerError('EVIDENCE_REQUIRED','Fence requires a reason.',2)
         with self._tx(True) as db:
-            self._pool(db,account_id,compute); t=now()
+            self._pool(db,account_id,compute); t=utc(at) if at is not None else now()
             db.execute('UPDATE pools SET paused=?,generation=generation+1,trial=NULL WHERE account_id=? AND compute=?',(t,account_id,compute))
             self._event(db,account_id,'FENCED',compute,evidence=reason)
             return t
@@ -745,3 +1003,281 @@ class Store:
                 self._event(db,account_id,'PREVIOUS_ARTIFACT',r['compute'],run_id,json.dumps(artifacts[kind]))
             artifacts[kind]=entry
             return self._change(db,r,r['phase'],artifacts=artifacts)
+
+    def record_routing_event(self, account_id, change, compute=None, run_id=None, evidence=None):
+        with self._tx(True) as db:
+            self._event(db, account_id, change, compute, run_id, json.dumps(evidence) if isinstance(evidence, (dict, list)) else evidence)
+
+    def select_and_reserve(self, compute, run_template, *, account_ref=None, tag=None, strategy='balanced',
+                           exclude_accounts=(), submitted_by=None, attempt_index=1, intent_group_id=None, routing_mode='auto'):
+        """Atomically select an eligible account with a free slot and reserve a hold."""
+        if strategy not in ('balanced', 'pack', 'least-used'):
+            raise RunnerError('INVALID_INPUT', 'Strategy must be balanced, pack, or least-used.', 2)
+        tag_norm = tag.lower() if isinstance(tag, str) else None
+        excluded = set(exclude_accounts)
+        with self._tx(True) as db:
+            self._check_member_quota(db, submitted_by, compute)
+            if account_ref is not None:
+                candidates = [self._find_account(db, account_ref)]
+                if not candidates[0]['enabled'] or candidates[0]['draining']:
+                    return None, None, {'reasons': ['POOL_PAUSED'], 'recheck_accounts': [], 'candidates': []}
+            else:
+                candidates = [self._decode_account(r) for r in db.execute(
+                    'SELECT * FROM accounts WHERE enabled=1 AND draining=0 ORDER BY priority DESC, rowid ASC').fetchall()]
+                if tag_norm:
+                    candidates = [c for c in candidates if tag_norm in c['tags']]
+            candidates = [c for c in candidates if c['account_id'] not in excluded]
+            if not candidates:
+                return None, None, {'reasons': ['NO_ELIGIBLE_ACCOUNT'], 'recheck_accounts': [], 'candidates': []}
+
+            t = now()
+            eligible, reasons, recheck_accounts, diag_candidates = [], [], [], []
+            for acc in candidates:
+                aid = acc['account_id']
+                p = self._pool(db, aid, compute)
+                ps = self._pool_slots(db, aid, compute)
+                throttle = self._provider_throttle(db, aid)
+                quota = self._gpu_quota(db, aid) if compute == 'gpu' else None
+                ambig = db.execute(
+                    "SELECT phase FROM runs WHERE account_id=? AND fingerprint=? AND phase IN ('UNCERTAIN','DISPATCHING') LIMIT 1",
+                    (aid, run_template['fingerprint'])).fetchone()
+                skip = None
+                if ambig:
+                    skip = 'DISPATCH_IN_PROGRESS' if ambig['phase'] == 'DISPATCHING' else 'UNRESOLVED_INTENT'
+                elif throttle and throttle['active']:
+                    skip = 'RATE_LIMIT'
+                elif compute == 'gpu' and quota['availability'] == 'exhausted':
+                    skip = 'GPU_QUOTA_EXHAUSTED'
+                    if quota['recheck_due']:
+                        recheck_accounts.append(acc)
+                elif p['paused']:
+                    skip = 'POOL_PAUSED'
+                elif not ps['local_free']:
+                    skip = 'LOCAL_CAPACITY'
+                elif p['gated'] and (p['trial'] or p['retry_at'] > t):
+                    skip = 'CAPACITY_GATE'
+
+                last_disp = db.execute('SELECT max(created_at) FROM runs WHERE account_id=?', (aid,)).fetchone()[0] or ''
+                diag_candidates.append({
+                    'alias': acc['alias'], 'local_free': ps['local_free'], 'gated': bool(p['gated']),
+                    'gpu_remaining': quota['remaining_seconds'] if quota else None, 'skip': skip,
+                })
+                if skip:
+                    reasons.append(skip)
+                    continue
+
+                quota_rank = 0
+                if compute == 'gpu':
+                    rem = quota['remaining_seconds']
+                    quota_rank = (0, -(rem or 0.0)) if quota['availability'] == 'available' else (1, 0.0)
+                if strategy == 'pack':
+                    free_key = ps['local_free']
+                elif strategy == 'least-used':
+                    free_key = ps['held']
+                else:
+                    free_key = -ps['local_free']
+                rank = (1 if p['gated'] else 0, -acc['priority'], quota_rank, free_key, last_disp, acc['alias'])
+                eligible.append((rank, acc))
+
+            if not eligible:
+                return None, None, {'reasons': reasons or ['LOCAL_CAPACITY'], 'recheck_accounts': recheck_accounts,
+                                    'candidates': diag_candidates}
+
+            eligible.sort(key=lambda item: item[0])
+            winner = eligible[0][1]
+            selected_template = (run_template.get('by_account') or {}).get(winner['account_id'], run_template)
+            run_payload = dict(selected_template, compute=compute, routing_mode=routing_mode,
+                               attempt_index=attempt_index, submitted_by=submitted_by, intent_group_id=intent_group_id)
+            stored = self._reserve_tx(db, winner['account_id'], run_payload)
+            self._event(db, winner['account_id'], 'ROUTING_SELECTED', compute, stored['run_id'],
+                        json.dumps({'strategy': strategy, 'mode': routing_mode, 'attempt': attempt_index,
+                                    'winner': winner['alias'], 'candidates': diag_candidates}))
+            return winner, stored, {'reasons': reasons, 'recheck_accounts': [], 'candidates': diag_candidates}
+
+    def fleet_slots(self, account_ids=None, *, tag=None):
+        with self._tx() as db:
+            all_accounts = [self._decode_account(r) for r in db.execute('SELECT * FROM accounts ORDER BY priority DESC, rowid ASC').fetchall()]
+            if account_ids is not None:
+                wanted = set(account_ids)
+                all_accounts = [a for a in all_accounts if a['account_id'] in wanted]
+            if tag:
+                tag_low = tag.lower()
+                all_accounts = [a for a in all_accounts if tag_low in a['tags']]
+            if not all_accounts:
+                raise RunnerError('NOT_CONFIGURED', 'No matching accounts configured.', 2)
+            views = []
+            t = now()
+            eligible_cpu = eligible_gpu = 0
+            total_gpu_rem = 0.0
+            has_gpu_rem = False
+            refresh_times = []
+            for acc in all_accounts:
+                aid = acc['account_id']
+                s = self.slots(aid) if len(all_accounts) == 1 else self._slots(db, aid)
+                active = acc['enabled'] and not acc['draining']
+                throttled = bool(s['provider_throttle'] and s['provider_throttle']['active'])
+                if active and not throttled:
+                    for c in ('cpu', 'gpu'):
+                        pool = s[c]
+                        if (not pool['paused'] and pool['local_free'] > 0
+                                and (not pool['gated'] or (not pool['trial'] and (pool['retry_at'] or '') <= t))):
+                            if c == 'cpu':
+                                eligible_cpu += 1
+                            elif s['gpu_quota']['availability'] != 'exhausted':
+                                eligible_gpu += 1
+                gq = s['gpu_quota']
+                if gq.get('remaining_seconds') is not None:
+                    total_gpu_rem += gq['remaining_seconds']
+                    has_gpu_rem = True
+                if gq.get('refresh_at'):
+                    refresh_times.append(gq['refresh_at'])
+                views.append({
+                    'account_id': aid, 'username': acc['username'], 'alias': acc['alias'],
+                    'enabled': acc['enabled'], 'draining': acc['draining'], 'priority': acc['priority'],
+                    'tags': acc['tags'], 'credential_ref': acc['credential_ref'],
+                    'pools': {'cpu': s['cpu'], 'gpu': s['gpu']}, 'total': s['total'],
+                    'provider_throttle': s['provider_throttle'], 'gpu_quota': gq, 'errors': [],
+                })
+
+            def agg_pool(name):
+                keys = ('limit', 'occupied', 'reserved', 'held', 'local_free')
+                res = {k: sum(v['pools'][name][k] if name in ('cpu', 'gpu') else v['total'][k] for v in views) for k in keys}
+                return res
+
+            primary = views[0]
+            return {
+                'fleet_cpu': agg_pool('cpu'),
+                'fleet_gpu': agg_pool('gpu'),
+                'fleet_total': agg_pool('total'),
+                'eligible_accounts': {'cpu': eligible_cpu, 'gpu': eligible_gpu, 'total': sum(1 for a in all_accounts if a['enabled'] and not a['draining'])},
+                'total_gpu_remaining_seconds': round(total_gpu_rem, 3) if has_gpu_rem else None,
+                'earliest_gpu_refresh_at': min(refresh_times) if refresh_times else None,
+                'cpu': primary['pools']['cpu'] if len(views) == 1 else {**agg_pool('cpu'), 'paused': None, 'gated': False, 'retry_at': None, 'trial': None, 'last_rejection': None, 'rejected_run': None, 'reason': None},
+                'gpu': primary['pools']['gpu'] if len(views) == 1 else {**agg_pool('gpu'), 'paused': None, 'gated': False, 'retry_at': None, 'trial': None, 'last_rejection': None, 'rejected_run': None, 'reason': None},
+                'total': primary['total'] if len(views) == 1 else agg_pool('total'),
+                'provider_throttle': primary['provider_throttle'],
+                'gpu_quota': primary['gpu_quota'],
+                'accounts': views,
+            }
+
+    def fleet_report(self, *, account_ids=None, tag=None, submitted_by=None, compute=None, phase=None,
+                     since=None, until=None, limit=10, group_by=None):
+        if type(limit) is not int or limit < 0 or compute not in (None, *MAX):
+            raise RunnerError('INVALID_FILTER', 'Invalid report filter.', 2)
+        if group_by is not None and group_by not in ('account', 'user', 'compute', 'tag', 'day'):
+            raise RunnerError('INVALID_FILTER', 'Group-by must be account, user, compute, tag, or day.', 2)
+        slots = self.fleet_slots(account_ids=account_ids, tag=tag)
+        selected_ids = [a['account_id'] for a in slots['accounts']]
+        acc_by_id = {a['account_id']: a for a in slots['accounts']}
+        placeholders = ','.join('?' for _ in selected_ids)
+        where = f' WHERE account_id IN ({placeholders})'
+        args = list(selected_ids)
+        for expr, val in [('created_at>=?', since), ('created_at<?', until), ('compute=?', compute),
+                          ('submitted_by=?', submitted_by), ('phase=?', phase.upper() if phase else None)]:
+            if val is not None:
+                where += ' AND ' + expr
+                args.append(utc(val) if 'created_at' in expr else val)
+
+        with self._tx() as db:
+            rows = [self._decode(x) for x in db.execute(
+                'SELECT * FROM runs' + where + ' ORDER BY created_at DESC, run_id DESC LIMIT ?', (*args, limit)).fetchall()]
+            for r in rows:
+                acc = acc_by_id.get(r['account_id'])
+                if acc:
+                    r.setdefault('account_alias', acc['alias'])
+            all_rows = [self._decode(x) for x in db.execute(
+                'SELECT * FROM runs' + where + ' ORDER BY created_at DESC, run_id DESC', args).fetchall()]
+            counts = {'matching_count': 0, 'displayed_count': len(rows), 'accepted_ever': 0, 'mismatches': 0}
+            counts.update(dict.fromkeys(('accepted_active', 'queued', 'running', 'completed',
+                                         'failed_execution', 'rejected', 'uncertain', 'reserved',
+                                         'dispatching', 'not_sent', 'operator_resolved'), 0))
+            names = {'TRACKED': 'accepted_active', 'COMPLETE': 'completed', 'ERROR': 'failed_execution'}
+            for r in all_rows:
+                p, st = r['phase'], r.get('status')
+                bucket = st if p in ('TRACKED', 'FINISHED') and st in ('QUEUED', 'RUNNING', 'COMPLETE', 'ERROR') else p
+                key = names.get(bucket, bucket.lower())
+                counts[key] = counts.get(key, 0) + 1
+                counts['matching_count'] += 1
+                if r.get('accepted_at') is not None:
+                    counts['accepted_ever'] += 1
+                if r.get('mismatch'):
+                    counts['mismatches'] += 1
+
+            groups = None
+            if group_by:
+                grouped = {}
+                for r in all_rows:
+                    acc = acc_by_id.get(r['account_id'], {})
+                    if group_by == 'account':
+                        gkeys = [acc.get('alias') or r.get('username') or r['account_id']]
+                    elif group_by == 'user':
+                        gkeys = [r.get('submitted_by') or 'unknown']
+                    elif group_by == 'compute':
+                        gkeys = [r['compute']]
+                    elif group_by == 'day':
+                        gkeys = [r['created_at'][:10]]
+                    else:
+                        gkeys = acc.get('tags') or ['untagged']
+                    for gk in gkeys:
+                        g = grouped.setdefault(gk, {
+                            'group': gk, 'total': 0, 'accepted_ever': 0, 'completed': 0,
+                            'failed_execution': 0, 'rejected': 0, 'uncertain': 0, 'active': 0,
+                            'failovers': 0, 'rate_limits': 0, 'capacity_rejections': 0,
+                        })
+                        g['total'] += 1
+                        if r.get('accepted_at') is not None:
+                            g['accepted_ever'] += 1
+                        if r['phase'] == 'FINISHED' and r.get('status') == 'COMPLETE':
+                            g['completed'] += 1
+                        elif r['phase'] == 'FINISHED' and r.get('status') == 'ERROR':
+                            g['failed_execution'] += 1
+                        elif r['phase'] == 'REJECTED':
+                            g['rejected'] += 1
+                        elif r['phase'] == 'UNCERTAIN':
+                            g['uncertain'] += 1
+                        elif r['phase'] in ('RESERVED', 'DISPATCHING', 'TRACKED'):
+                            g['active'] += 1
+                        if (r.get('attempt_index') or 1) > 1:
+                            g['failovers'] += 1
+                        if r.get('code') == 'RATE_LIMIT':
+                            g['rate_limits'] += 1
+                        if r.get('code') in ('CAPACITY_CPU', 'CAPACITY_GPU'):
+                            g['capacity_rejections'] += 1
+                groups = [grouped[k] for k in sorted(grouped)]
+
+            return {**slots, 'runs': rows, 'history_counts': counts,
+                    'matching_count': counts['matching_count'], 'displayed_count': counts['displayed_count'],
+                    'groups': groups}
+
+    def audit(self, *, account_id=None, run_id=None, event=None, since=None, until=None, limit=50):
+        if type(limit) is not int or limit < 0:
+            raise RunnerError('INVALID_FILTER', 'Invalid audit limit.', 2)
+        where, args = [], []
+        for expr, val in [('e.account_id=?', account_id), ('e.run_id=?', run_id),
+                          ('e.change=?', event.upper() if event else None),
+                          ('e.at>=?', utc(since) if since else None), ('e.at<?', utc(until) if until else None)]:
+            if val is not None:
+                where.append(expr)
+                args.append(val)
+        sql = ('SELECT e.sequence, e.account_id, a.alias, a.username, e.compute, e.run_id, e.at, e.change, e.evidence '
+               'FROM events e LEFT JOIN accounts a ON a.account_id = e.account_id')
+        if where:
+            sql += ' WHERE ' + ' AND '.join(where)
+        sql += ' ORDER BY e.sequence DESC LIMIT ?'
+        args.append(limit)
+        with self._tx() as db:
+            rows = []
+            for r in db.execute(sql, args).fetchall():
+                ev = r['evidence']
+                if isinstance(ev, str) and ev.startswith(('{', '[')):
+                    try:
+                        ev = json.loads(ev)
+                    except ValueError:
+                        pass
+                rows.append({
+                    'sequence': r['sequence'], 'account_id': r['account_id'],
+                    'account_alias': r['alias'] or r['username'], 'username': r['username'],
+                    'compute': r['compute'], 'run_id': r['run_id'], 'at': r['at'],
+                    'event': r['change'], 'evidence': ev,
+                })
+            return rows

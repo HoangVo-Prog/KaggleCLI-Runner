@@ -2,6 +2,34 @@
 
 All notable changes to KaggleCLI-Runner are recorded in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-11
+
+### Added
+
+- **Multi-account pooling & credential resolver (`src/kaggle_runner/credentials.py`):**
+  - `CredentialResolver` supporting `env:<VAR>`, `file:<ABS_PATH>` (with non-symlink and POSIX `0600` permission enforcement), and `keyring:<service>/<key>`, with principal-binding preserved on every verify.
+  - Account registry & lifecycle CLI `kgr account {add,list,show,check,update,rotate,drain,remove}` with aliases, priorities, tags, draining, zero-downtime token rotation, and `ACCOUNT_IN_USE` deletion protection.
+- **Dynamic free-slot routing & deterministic failover (`Engine.submit_routed()`, `Store.select_and_reserve()`):**
+  - Automatically picks an eligible account with free CPU/GPU slots using `--strategy {balanced,pack,least-used}` (respecting `--account` pin, `--tag` filter, rate limits, capacity gates, GPU quota, and member fair-share quotas).
+  - Safely fails over to the next eligible account on definite pre-send auth/throttle failures or `REJECTED` receipts (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`), while strictly halting without failover on `UNCERTAIN`.
+  - Records full routing attribution (`account_alias`, `routing.mode`, `attempt_index`, `intent_group_id`, `submitted_by`, `failed_over_from`) and global `--key` replay across the pool.
+- **Fleet management, analytics & governance:**
+  - `kgr slots` fleet capacity & GPU quota dashboard (`fleet_cpu`, `fleet_gpu`, `eligible_accounts`, `total_gpu_remaining_seconds`, concurrent `quota_fleet`).
+  - `kgr report`, `kgr list`, and new `kgr stats` with multi-dimensional filters (`--account`, `--tag`, `--submitted-by`, `--phase`), `--group-by {account,user,compute,tag,day}`, and `--format {text,json,csv,markdown}`.
+  - Auto-routed `status`, `logs`, `output`, `refresh` (parallel `refresh_fleet`), `recover` (incl. `--pause all --all-accounts`), multi-account `download` (`--layout flat|by-account`, `--manifest`), `kgr audit`, and `kgr quota {set,list,remove}`.
+- **Automatic schema v1 -> v2 migration:** Seamlessly upgrades existing v1 ledgers in place inside `Store.__init__()` without data loss.
+
+### Fixed
+
+- **Concurrent dispatch lock ordering (`Store.sender_lock`, `Engine.submit_routed()`):** Moved `sender_lock` to `locks/dispatch-<run_id>.lock` and acquired it before `select_and_reserve()` in `Engine.submit_routed()`, eliminating a concurrency race where preflight `refresh()` could settle a freshly `RESERVED` run as `NOT_SENT` during initial token verification and cause `STORAGE_INTEGRITY` on `create_run_dir()`.
+
+### Verification
+
+- **Offline regression suite:** Passed **89/89** tests across Windows 11 and Linux (WSL2 Ubuntu 22.04), including `test_runner_multi_account.py` (with concurrent `submit_routed` + `refresh` race regression) and `tools/verify_wheel.py` (`9` modules), `0` failures, `0` skips.
+- **Live 3-account validation (2026-12-11, `hoanggvo`, `toanltv`, `hggggv`):**
+  - Wave 1 (`multi-063423`): 5 CPU + 3 GPU (`2 × Tesla T4` each) runs routed across all 3 accounts completed and downloaded with `kgr download --layout by-account --manifest` (`16` files, `0` failures); caught and fixed the `cpu-04` `sender_lock` concurrency race.
+  - Wave 2 (`multi-fix-064456`): 6 simultaneous `kgr submit` CPU processes balanced `2/2/2` across `hoanggvo`, `hggggv`, and `toanltv` (`9.563s` wall, `0` errors), all completing and downloading cleanly (`12` files, `0` failures).
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
@@ -30,5 +58,6 @@ All notable changes to KaggleCLI-Runner are recorded in this file. The format fo
 
 Initial stable Windows release of `kaggle-cli-runner` (`kgr`): standalone 8-module architecture over `kagglesdk==0.1.38`, 12 CLI commands, independent CPU/GPU pools (5/2), SQLite ledger, exact-version tracking & artifact retrieval, GPU quota management, HTTP 429 provider backoff, and conservative `UNCERTAIN` recovery. Full release history is preserved in `docs/archive/`.
 
+[2.0.0]: https://github.com/HoangVo-Prog/KaggleCLI-Runner/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/HoangVo-Prog/KaggleCLI-Runner/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/HoangVo-Prog/KaggleCLI-Runner/releases/tag/v1.0.0

@@ -113,4 +113,18 @@ kgr submit infer.ipynb --compute gpu `
 
 If you call `kgr` from a script whose environment does not add `Scripts\` to `PATH`, invoke `python -m kaggle_runner` or the full path to `Scripts\kgr.exe`.
 
+## 7. Multi-account team pooling (`v2.0`)
+
+Pool multiple Kaggle accounts on one Windows host with automatic free-slot routing:
+
+```powershell
+$env:KAGGLE_TOK_1 = Read-Host -Prompt 'Token A' -MaskInput
+$env:KAGGLE_TOK_2 = Read-Host -Prompt 'Token B' -MaskInput
+kgr account add --owner user-a --alias team-a --credential-ref env:KAGGLE_TOK_1 --tag team
+kgr account add --owner user-b --alias team-b --credential-ref env:KAGGLE_TOK_2 --tag team
+kgr slots --cached
+kgr submit first-run\hello.py --compute cpu --key batch-01 --timeout-seconds 600 --json
+kgr stats --group-by account --format markdown
+```
+
 For all error and reason codes, see [Troubleshooting](troubleshooting.md) and [CLI Reference](cli-reference.md).

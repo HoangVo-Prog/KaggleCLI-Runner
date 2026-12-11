@@ -1,6 +1,8 @@
-"""Command-line interface for the single-account execution ledger."""
+"""Command-line interface for the multi-account Kaggle execution ledger."""
 import argparse
+import csv
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -20,18 +22,78 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser():
-    p = Parser(prog='kgr', description='Manage public, internet-enabled Kaggle workloads.')
+    p = Parser(prog='kgr', description='Manage public, internet-enabled Kaggle workloads across accounts.')
     subs = p.add_subparsers(dest='op', required=True)
     def cmd(name, help):
         sub = subs.add_parser(name, help=help)
         sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
         return sub
-    cfg = cmd('configure', 'register the sole account or adjust its limits')
+    cfg = cmd('configure', 'register the primary account or adjust its limits')
     cfg.add_argument('--owner', required=True)
     for c in ('cpu', 'gpu'):
         cfg.add_argument('--' + c + '-limit', type=int)
-    auth = cmd('auth', 'verify the configured account')
+
+    acct = cmd('account', 'manage Kaggle accounts and credential references')
+    acct_subs = acct.add_subparsers(dest='account_op', required=True)
+    def acmd(name, help):
+        sub = acct_subs.add_parser(name, help=help)
+        sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        return sub
+    a_add = acmd('add', 'register an account in the pool')
+    a_add.add_argument('--owner', required=True)
+    a_add.add_argument('--alias', required=True)
+    a_add.add_argument('--credential-ref', default='env:KAGGLE_API_TOKEN')
+    a_add.add_argument('--cpu-limit', type=int)
+    a_add.add_argument('--gpu-limit', type=int)
+    a_add.add_argument('--priority', type=int, default=100)
+    a_add.add_argument('--tag', action='append', default=[])
+    a_add.add_argument('--skip-verify', action='store_true')
+    a_list = acmd('list', 'list configured accounts')
+    a_list.add_argument('--cached', action='store_true')
+    a_list.add_argument('--tag')
+    a_show = acmd('show', 'show details for one account')
+    a_show.add_argument('identifier')
+    a_show.add_argument('--cached', action='store_true')
+    a_chk = acmd('check', 'verify account token(s) with Kaggle')
+    a_chk.add_argument('identifier', nargs='?')
+    a_chk.add_argument('--all', action='store_true', dest='all_accounts')
+    a_upd = acmd('update', 'update account limits, priority, tags, or status')
+    a_upd.add_argument('identifier')
+    a_upd.add_argument('--cpu-limit', type=int)
+    a_upd.add_argument('--gpu-limit', type=int)
+    a_upd.add_argument('--priority', type=int)
+    a_en = a_upd.add_mutually_exclusive_group()
+    a_en.add_argument('--enable', action='store_true')
+    a_en.add_argument('--disable', action='store_true')
+    a_upd.add_argument('--add-tag', action='append', default=[])
+    a_upd.add_argument('--remove-tag', action='append', default=[])
+    a_rot = acmd('rotate', 'rotate credential_ref for an account')
+    a_rot.add_argument('identifier')
+    a_rot.add_argument('--credential-ref', required=True)
+    a_rot.add_argument('--skip-verify', action='store_true')
+    a_drn = acmd('drain', 'block new admissions while active runs finish')
+    a_drn.add_argument('identifier')
+    a_drn.add_argument('--reason', required=True)
+    acmd('remove', 'remove an unused account with zero runs').add_argument('identifier')
+
+    qcmd = cmd('quota', 'manage member fair-share quotas')
+    q_subs = qcmd.add_subparsers(dest='quota_op', required=True)
+    def qsub(name, help):
+        sub = q_subs.add_parser(name, help=help)
+        sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        return sub
+    q_set = qsub('set', 'set or update member quota limits')
+    q_set.add_argument('--member', required=True)
+    q_set.add_argument('--max-cpu', type=int)
+    q_set.add_argument('--max-gpu', type=int)
+    q_set.add_argument('--weekly-gpu-hours', type=float)
+    qsub('list', 'list configured member quotas')
+    qsub('remove', 'remove member quota limits').add_argument('--member', required=True)
+
+    auth = cmd('auth', 'verify configured account credentials')
     auth.add_argument('action', choices=['check'])
+    auth.add_argument('--account')
+
     for name in ('validate', 'submit'):
         s = cmd(name, f'{name} a public, internet-enabled workload')
         s.add_argument('path', type=Path)
@@ -41,47 +103,85 @@ def build_parser():
         s.add_argument('--timeout-seconds', type=int)
         if name == 'submit':
             s.add_argument('--key')
-    for name in ('slots', 'report', 'list'):
-        s = cmd(name, 'inspect current pools' if name == 'slots' else 'inspect run history')
+            s.add_argument('--account')
+            s.add_argument('--tag')
+            s.add_argument('--strategy', choices=['balanced', 'pack', 'least-used'], default='balanced')
+            s.add_argument('--no-failover', action='store_true')
+            s.add_argument('--submitted-by')
+
+    for name in ('slots', 'report', 'list', 'stats'):
+        help_text = {'slots': 'inspect current pools', 'stats': 'summarize fleet run analytics'}.get(name, 'inspect run history')
+        s = cmd(name, help_text)
         s.add_argument('--cached', action='store_true', help='use the local ledger only')
+        s.add_argument('--account')
+        s.add_argument('--tag')
         if name == 'slots':
             s.add_argument('--quota', action='store_true')
             s.add_argument('--details', action='store_true', help='explicitly request pool details (already included by default)')
         else:
             s.add_argument('--compute', choices=['cpu', 'gpu'])
+            s.add_argument('--submitted-by')
+            s.add_argument('--phase')
             s.add_argument('--since')
             s.add_argument('--until')
-            s.add_argument('--limit', type=int, default=10)
+            s.add_argument('--limit', type=int, default=10000 if name == 'stats' else 10)
+            s.add_argument('--group-by', choices=['account', 'user', 'compute', 'tag', 'day'],
+                           default='account' if name == 'stats' else None)
+            s.add_argument('--format', choices=['text', 'json', 'csv', 'markdown'], default='text')
+
     s = cmd('status', 'inspect one run')
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument('run_id', nargs='?')
     g.add_argument('--key')
     s.add_argument('--cached', action='store_true')
-    cmd('refresh', 'reconcile outstanding runs').add_argument('run_id', nargs='?')
+
+    rf = cmd('refresh', 'reconcile outstanding runs')
+    rf.add_argument('run_id', nargs='?')
+    rf.add_argument('--account')
+    rf.add_argument('--tag')
+
     for kind in ('output', 'logs'):
         s = cmd(kind, 'retrieve exact-version ' + kind)
         s.add_argument('run_id')
         s.add_argument('--out', type=Path)
+
     dl = cmd('download', 'download exact-version log files and output files for one or more runs')
     dl.add_argument('run_ids', nargs='*')
     dl.add_argument('--key', action='append', default=[], dest='keys')
     dl.add_argument('--all', action='store_true', dest='all_runs', help='download matching attributed runs from history')
+    dl.add_argument('--account')
+    dl.add_argument('--tag')
+    dl.add_argument('--submitted-by')
     dl.add_argument('--compute', choices=['cpu', 'gpu'])
     dl.add_argument('--since')
     dl.add_argument('--until')
     dl.add_argument('--limit', type=int)
     dl.add_argument('--type', choices=['all', 'logs', 'files'], default='all', dest='output_type')
+    dl.add_argument('--layout', choices=['flat', 'by-account'], default='flat')
+    dl.add_argument('--manifest', action='store_true')
     dl.add_argument('--out', type=Path, required=True)
+
     s = cmd('recover', 'reconcile one run or fence/resume a pool')
     target = s.add_mutually_exclusive_group(required=True)
     target.add_argument('run_id', nargs='?')
-    target.add_argument('--pause', choices=['cpu', 'gpu'])
-    target.add_argument('--resume', choices=['cpu', 'gpu'])
+    target.add_argument('--pause', choices=['cpu', 'gpu', 'all'])
+    target.add_argument('--resume', choices=['cpu', 'gpu', 'all'])
+    scope = s.add_mutually_exclusive_group()
+    scope.add_argument('--account')
+    scope.add_argument('--all-accounts', action='store_true')
     s.add_argument('--disposition', choices=['ended-in-ui', 'not-submitted', 'pool-drained'])
     s.add_argument('--evidence')
     s.add_argument('--reason')
     s.add_argument('--fenced-at', help='exact UTC timestamp returned by --pause, required for --resume')
     s.add_argument('--evidence-at', help='time of the operator observation for a run disposition')
+
+    au = cmd('audit', 'inspect fleet routing, quota, throttle, and recovery audit events')
+    au.add_argument('--account')
+    au.add_argument('--event')
+    au.add_argument('--run-id')
+    au.add_argument('--since')
+    au.add_argument('--until')
+    au.add_argument('--limit', type=int, default=50)
     return p
 
 
@@ -98,20 +198,21 @@ def utc(value):
 
 
 def account_info(account):
-    return {'account_id': account['account_id'], 'username': account['username']}
+    info = {'account_id': account['account_id'], 'username': account['username']}
+    if account.get('alias'):
+        info['alias'] = account['alias']
+    return info
 
 
-def run_view(run):
+def run_view(run, *, failed_over_from=None):
     # Report only operational fields, never local snapshot contents or caller keys.
-    fields = ('run_id', 'account_id', 'username', 'source_name', 'kind', 'compute',
+    fields = ('run_id', 'account_id', 'username', 'account_alias', 'source_name', 'kind', 'compute',
               'sha256', 'phase', 'revision', 'expected_slug', 'ref', 'url', 'version',
               'kernel_id', 'created_at', 'dispatched_at', 'accepted_at', 'status',
               'raw_status', 'observed_at', 'read_error', 'read_error_at', 'code',
               'mismatch', 'started_at', 'ended_at', 'duration_seconds', 'timing_provenance',
               'timeout_seconds', 'disposition')
     row = {k: run.get(k) for k in fields}
-    # accepted_at in schema 1 is when this installation learned of acceptance,
-    # including delayed reconciliation. It is not a provider execution timestamp.
     row.update(provider_url=run.get('provider_url'), attributed_at=row['accepted_at'],
                provider_accepted_at=None, timing_provenance='no_exact_execution_endpoints',
                observation_freshness=('stale_after_read_error' if row['read_error_at'] else
@@ -120,7 +221,12 @@ def run_view(run):
         row['url'] = 'https://www.kaggle.com/code/' + row['ref']
     meta = run.get('metadata') or {}
     row.update(accelerator=meta.get('machine_shape'), datasets=meta.get('dataset_sources', []),
-               models=meta.get('model_sources', []), artifacts=run.get('artifacts', {}))
+               models=meta.get('model_sources', []), artifacts=run.get('artifacts', {}),
+               routing={'mode': run.get('routing_mode') or 'auto',
+                        'attempt_index': run.get('attempt_index') or 1,
+                        'intent_group_id': run.get('intent_group_id'),
+                        'submitted_by': run.get('submitted_by'),
+                        **({'failed_over_from': failed_over_from} if failed_over_from else {})})
     return row
 
 
@@ -177,23 +283,135 @@ def handle(args, root, adapter_factory, result):
         result['account'] = account_info(account)
         result.update(store.slots(account['account_id']))
         return
-    run_id = getattr(args, 'run_id', None)
-    run = store.get(run_id) if run_id else None
-    account = store.account()
-    identity = result['account'] = account_info(account)
-    aid = identity['account_id']
-    if run_id and (not run or run['account_id'] != aid):
-        raise RunnerError('RUN_NOT_FOUND', 'No matching run in this account.', 2)
-    if op == 'status' and args.key is not None:
-        run = store.by_key(aid, args.key)
-        if not run:
-            raise RunnerError('RUN_NOT_FOUND', 'No matching key in this account.', 2)
-        run_id = run['run_id']
-    if run_id:
-        result['run_id'] = run_id
+
     def engine():
         from .operations import Engine
         return Engine(store, adapter_factory)
+
+    if op == 'account':
+        aop = args.account_op
+        if aop == 'add':
+            acc = store.add_account(args.owner, args.alias, args.credential_ref,
+                                    cpu_limit=args.cpu_limit, gpu_limit=args.gpu_limit,
+                                    priority=args.priority, tags=args.tag)
+            if not args.skip_verify:
+                try:
+                    engine().verify(acc)
+                except RunnerError:
+                    store.remove_account(acc['account_id'])
+                    raise
+            result['account'] = account_info(acc)
+            result.update(store.fleet_slots(account_ids=[acc['account_id']]))
+            return
+        if aop == 'list':
+            all_accs = store.accounts(tag=args.tag)
+            if not all_accs:
+                result['accounts'] = []
+                return
+            if not args.cached:
+                engine().refresh_fleet(all_accs)
+            result.update(store.fleet_slots(account_ids=[a['account_id'] for a in all_accs]))
+            return
+        if aop == 'show':
+            acc = store.account_by_ref(args.identifier)
+            if not args.cached:
+                engine().refresh(acc)
+            result['account'] = account_info(acc)
+            result.update(store.fleet_slots(account_ids=[acc['account_id']]))
+            result['events'] = store.audit(account_id=acc['account_id'], limit=10)
+            return
+        if aop == 'check':
+            targets = [store.account_by_ref(args.identifier)] if args.identifier else store.accounts(enabled_only=True)
+            if not targets:
+                raise RunnerError('NOT_CONFIGURED', 'No enabled accounts configured.', 2)
+            checks, check_errors = [], []
+            eng = engine()
+            for acc in targets:
+                try:
+                    eng.verify(acc)
+                    checks.append({'account_id': acc['account_id'], 'alias': acc['alias'],
+                                   'username': acc['username'], 'ok': True, 'code': 'OK'})
+                except RunnerError as exc:
+                    checks.append({'account_id': acc['account_id'], 'alias': acc['alias'],
+                                   'username': acc['username'], 'ok': False, 'code': exc.code, 'error': exc.message})
+                    check_errors.append({'account_id': acc['account_id'], 'run_id': None, 'code': exc.code,
+                                         'message': exc.message, 'exit_code': exc.exit_code})
+            result['account'] = account_info(targets[0]) if len(targets) == 1 else None
+            result['checks'] = checks
+            result['errors'] = check_errors
+            result['partial'] = bool(check_errors)
+            if check_errors:
+                e = next((x for x in check_errors if x['exit_code'] == 3), check_errors[0])
+                raise RunnerError(e['code'], 'One or more account credential checks failed.', e['exit_code'])
+            return
+        if aop == 'update':
+            enabled = True if args.enable else False if args.disable else None
+            acc = store.update_account(args.identifier, cpu_limit=args.cpu_limit, gpu_limit=args.gpu_limit,
+                                       priority=args.priority, enabled=enabled,
+                                       add_tags=args.add_tag, remove_tags=args.remove_tag)
+            result['account'] = account_info(acc)
+            result.update(store.fleet_slots(account_ids=[acc['account_id']]))
+            return
+        if aop == 'rotate':
+            acc = store.account_by_ref(args.identifier)
+            if not args.skip_verify:
+                engine().verify({**acc, 'credential_ref': args.credential_ref})
+            updated = store.rotate_account(acc['account_id'], args.credential_ref)
+            result['account'] = account_info(updated)
+            result.update(store.fleet_slots(account_ids=[updated['account_id']]))
+            return
+        if aop == 'drain':
+            acc = store.drain_account(args.identifier, args.reason)
+            result['account'] = account_info(acc)
+            result.update(store.fleet_slots(account_ids=[acc['account_id']]))
+            return
+        if aop == 'remove':
+            removed = store.remove_account(args.identifier)
+            result['account'] = account_info(removed)
+            result['removed'] = True
+            return
+
+    if op == 'quota':
+        qop = args.quota_op
+        if qop == 'set':
+            weekly_sec = args.weekly_gpu_hours * 3600.0 if args.weekly_gpu_hours is not None else None
+            result['member_quota'] = store.set_member_quota(
+                args.member, max_cpu_holds=args.max_cpu, max_gpu_holds=args.max_gpu, weekly_gpu_seconds=weekly_sec)
+        elif qop == 'list':
+            result['member_quotas'] = store.list_member_quotas()
+        elif qop == 'remove':
+            result['member_quota'] = store.remove_member_quota(args.member)
+        return
+
+    if op == 'audit':
+        aid_filter = store.account_by_ref(args.account)['account_id'] if args.account else None
+        since, until = utc(args.since), utc(args.until)
+        if args.limit < 0 or (since and until and since > until):
+            invalid('Invalid audit filter or limit.')
+        result['events'] = store.audit(account_id=aid_filter, run_id=args.run_id, event=args.event,
+                                       since=since, until=until, limit=args.limit)
+        return
+
+    run_id = getattr(args, 'run_id', None)
+    run = None
+    if op in ('status', 'logs', 'output', 'refresh', 'recover') and run_id:
+        run = store.get(run_id)
+        account = store.account(run['account_id'])
+    elif op == 'status' and args.key is not None:
+        run = store.by_key_any(args.key)
+        if not run:
+            raise RunnerError('RUN_NOT_FOUND', 'No matching key in the ledger.', 2)
+        run_id = run['run_id']
+        account = store.account(run['account_id'])
+    elif op == 'auth' and getattr(args, 'account', None):
+        account = store.account_by_ref(args.account)
+    else:
+        account = store.account()
+
+    identity = result['account'] = account_info(account)
+    aid = identity['account_id']
+    if run_id:
+        result['run_id'] = run_id
 
     errors = []
     def read(fn, *params, **kw):
@@ -203,33 +421,85 @@ def handle(args, root, adapter_factory, result):
             errors.append({'account_id': aid, 'run_id': exc.run_id or run_id, 'code': exc.code,
                            'message': exc.message, 'exit_code': exc.exit_code})
             return None
-    if op in ('report', 'list', 'slots', 'status', 'refresh'):
+
+    if op in ('report', 'list', 'slots', 'status', 'refresh', 'stats'):
         cached = result['cached'] = op == 'list' or getattr(args, 'cached', False)
-        if op in ('report', 'list'):
+        if op in ('report', 'list', 'stats'):
             since, until = utc(args.since), utc(args.until)
             if args.limit < 0 or args.limit > 2**63 - 1 or (since and until and since > until):
                 invalid('Invalid history range or limit.')
         if op == 'slots' and cached and args.quota:
             invalid('Live quota is incompatible with --cached.')
-        if not cached:
-            eng = engine()
-            errors.extend(read(eng.refresh, account, run_id=run_id) or [])
-        if op in ('report', 'list'):
-            result.update(store.report(aid, since=since, until=until, compute=args.compute, limit=args.limit))
-            result['runs'] = [run_view(r) for r in result['runs']]
-            result['history_filters'] = {'since': since, 'until': until, 'compute': args.compute, 'limit': args.limit}
-        elif op == 'slots':
-            quota = read(eng.quota, account) if args.quota and not errors else None
-            result.update(store.slots(aid))  # gpu_quota then reflects this read
-            if quota:
-                result['quota'] = {'queried': quota['queried'], 'observed_at': quota['observed_at']}
-        elif run_id:
-            result['run'] = run_view(store.get(run_id))
+
+        if run_id:
+            if not cached:
+                eng = engine()
+                errors.extend(read(eng.refresh, account, run_id=run_id) or [])
+            if op == 'status':
+                result['run'] = run_view(store.get(run_id))
+            else:
+                result.update(store.slots(aid))
+                result['run'] = run_view(store.get(run_id))
         else:
-            result.update(store.slots(aid))
-        if 'cpu' in result:
-            result['accounts'] = [{**identity, 'pools': {c: result[c] for c in ('cpu', 'gpu')}, 'total': result['total'],
-                                   'gpu_quota': result.get('gpu_quota'), 'errors': errors}]
+            acct_filter = getattr(args, 'account', None)
+            tag_filter = getattr(args, 'tag', None)
+            if acct_filter:
+                target_accounts = [store.account_by_ref(acct_filter)]
+            else:
+                target_accounts = store.accounts(tag=tag_filter)
+                if not target_accounts:
+                    raise RunnerError('NOT_CONFIGURED', 'No matching accounts configured.', 2)
+            target_ids = [a['account_id'] for a in target_accounts]
+            if len(target_accounts) == 1:
+                identity = result['account'] = account_info(target_accounts[0])
+            if not cached:
+                eng = engine()
+                fleet_errs = eng.refresh_fleet(target_accounts)
+                for taid, errs in fleet_errs.items():
+                    for err in errs:
+                        err.setdefault('account_id', taid)
+                        errors.append(err)
+            if op == 'slots':
+                if args.quota:
+                    errored_aids = {e['account_id'] for e in errors}
+                    clean_accounts = [a for a in target_accounts if a['account_id'] not in errored_aids]
+                    if clean_accounts:
+                        qres = eng.quota_fleet(clean_accounts)
+                        queried_times = []
+                        for qaid, entry in qres.items():
+                            if entry['ok']:
+                                queried_times.append((entry['data'].get('queried'), entry['data'].get('observed_at')))
+                            else:
+                                errors.append(entry['error'])
+                        if len(target_accounts) == 1 and queried_times:
+                            result['quota'] = {'queried': queried_times[0][0], 'observed_at': queried_times[0][1]}
+                        elif queried_times:
+                            result['quota'] = {'queried_accounts': len(queried_times)}
+                result.update(store.fleet_slots(account_ids=target_ids, tag=tag_filter))
+            elif op in ('report', 'list', 'stats'):
+                rep = store.fleet_report(
+                    account_ids=target_ids, tag=tag_filter,
+                    submitted_by=getattr(args, 'submitted_by', None),
+                    compute=args.compute, phase=getattr(args, 'phase', None),
+                    since=since, until=until, limit=args.limit,
+                    group_by=getattr(args, 'group_by', None),
+                )
+                result.update(rep)
+                result['runs'] = [run_view(r) for r in result['runs']]
+                result['history_filters'] = {
+                    'account': acct_filter, 'tag': tag_filter,
+                    'submitted_by': getattr(args, 'submitted_by', None),
+                    'compute': args.compute, 'phase': getattr(args, 'phase', None),
+                    'since': since, 'until': until, 'limit': args.limit,
+                    'group_by': getattr(args, 'group_by', None),
+                }
+            else:
+                result.update(store.fleet_slots(account_ids=target_ids, tag=tag_filter))
+            by_acct_err = {}
+            for issue in errors:
+                by_acct_err.setdefault(issue.get('account_id'), []).append(issue)
+            for acc_view in result.get('accounts', []):
+                acc_view['errors'] = by_acct_err.get(acc_view['account_id'], [])
         for issue in errors:
             issue.setdefault('account_id', aid)
         result['partial'] = bool(errors)
@@ -241,29 +511,32 @@ def handle(args, root, adapter_factory, result):
     if op == 'auth':
         result['verification'] = engine().verify(account)
     elif op == 'submit':
-        run = engine().submit(account, prepared, key=args.key)
-        result.update(run_id=run['run_id'], run=run_view(run))
-        submission_result(run)
+        winner, settled, failed_over = engine().submit_routed(
+            prepared, key=args.key, account_ref=args.account, tag=args.tag,
+            strategy=args.strategy, failover=not args.no_failover, submitted_by=args.submitted_by,
+        )
+        result['account'] = account_info(winner)
+        result.update(run_id=settled['run_id'], run=run_view(settled, failed_over_from=failed_over))
+        submission_result(settled)
     elif op in ('output', 'logs'):
         result['retrieval'] = engine().retrieve(account, run, op, destination=args.out)
     elif op == 'download':
         explicit = bool(args.run_ids or args.keys)
-        filtered = bool(args.all_runs or args.compute or args.since or args.until or args.limit is not None)
+        filtered = bool(args.all_runs or args.compute or args.account or args.tag or args.submitted_by
+                        or args.since or args.until or args.limit is not None)
         if explicit == filtered:
             invalid('Specify run IDs / --key, or use --all / history filters (not both).')
         runs, seen = [], set()
         if explicit:
             for rid in args.run_ids:
                 row = store.get(rid)
-                if row['account_id'] != aid:
-                    raise RunnerError('RUN_NOT_FOUND', 'No matching run in this account.', 2)
                 if row['run_id'] not in seen:
                     seen.add(row['run_id'])
                     runs.append(row)
             for key in args.keys:
-                row = store.by_key(aid, key)
+                row = store.by_key_any(key)
                 if not row:
-                    raise RunnerError('RUN_NOT_FOUND', 'No matching key in this account.', 2)
+                    raise RunnerError('RUN_NOT_FOUND', 'No matching key in the ledger.', 2)
                 if row['run_id'] not in seen:
                     seen.add(row['run_id'])
                     runs.append(row)
@@ -272,11 +545,15 @@ def handle(args, root, adapter_factory, result):
             limit = (10000 if args.all_runs else 10) if args.limit is None else args.limit
             if limit < 0 or limit > 2**63 - 1 or (since and until and since > until):
                 invalid('Invalid history range or limit.')
-            rows = store.report(aid, since=since, until=until, compute=args.compute, limit=limit)['runs']
+            acct_ids = [store.account_by_ref(args.account)['account_id']] if args.account else None
+            rows = store.fleet_report(account_ids=acct_ids, tag=args.tag, submitted_by=args.submitted_by,
+                                      since=since, until=until, compute=args.compute, limit=limit)['runs']
             runs = [r for r in rows if r.get('version')]
         if len(runs) == 1:
             result['run_id'] = runs[0]['run_id']
-        dl_result = engine().download(account, runs, args.out, kind=args.output_type)
+            result['account'] = account_info(store.account(runs[0]['account_id']))
+        dl_result = engine().download_fleet(runs, args.out, kind=args.output_type,
+                                            layout=args.layout, write_manifest=args.manifest)
         dl_errors = dl_result.pop('errors')
         result.update(dl_result, partial=bool(dl_errors), errors=dl_errors)
         if dl_errors:
@@ -286,20 +563,37 @@ def handle(args, root, adapter_factory, result):
         if args.pause or args.resume:
             if args.disposition:
                 invalid('A disposition applies to a run, not a pool.')
+            target_accounts = ([store.account_by_ref(args.account)] if args.account
+                               else store.accounts() if args.all_accounts else [account])
             if args.pause:
                 if not args.reason or args.evidence or args.evidence_at or args.fenced_at:
                     invalid('Pausing requires --reason only.')
-                stamp = store.fence(aid, args.pause, args.reason)
-                result['recovery'] = {'compute': args.pause, 'paused': True, 'fenced_at': stamp}
+                pools = ('cpu', 'gpu') if args.pause == 'all' else (args.pause,)
+                batch_at = datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+                fences = []
+                for acc in target_accounts:
+                    for pool in pools:
+                        stamp = store.fence(acc['account_id'], pool, args.reason, at=batch_at)
+                        fences.append({'account_id': acc['account_id'], 'alias': acc['alias'],
+                                       'compute': pool, 'paused': True, 'fenced_at': stamp})
+                result['recovery'] = fences[0] if len(fences) == 1 else {'fences': fences}
             else:
                 if not args.fenced_at or not args.evidence or not args.evidence_at:
                     invalid('Resuming requires --fenced-at, --evidence-at and --evidence.')
                 fence_time, observed = utc(args.fenced_at), utc(args.evidence_at)
                 if not fence_time < observed <= utc(datetime.now(timezone.utc).isoformat()):
                     invalid('Drainage evidence must be dated after the fence and not in the future.')
-                store.resume(aid, args.resume, fence_time, f'{observed} {args.evidence} {args.reason or ""}'.strip())
-                result['recovery'] = {'compute': args.resume, 'paused': False}
+                pools = ('cpu', 'gpu') if args.resume == 'all' else (args.resume,)
+                resumed = []
+                for acc in target_accounts:
+                    for pool in pools:
+                        store.resume(acc['account_id'], pool, fence_time, f'{observed} {args.evidence} {args.reason or ""}'.strip())
+                        resumed.append({'account_id': acc['account_id'], 'alias': acc['alias'],
+                                        'compute': pool, 'paused': False})
+                result['recovery'] = resumed[0] if len(resumed) == 1 else {'resumed': resumed}
         else:
+            if args.account or args.all_accounts:
+                invalid('--account and --all-accounts apply only to --pause or --resume.')
             if args.fenced_at or (args.disposition and not (args.evidence_at and args.reason and args.evidence)) or (not args.disposition and any((args.reason, args.evidence_at, args.evidence))):
                 invalid('Run disposition requires --disposition, --evidence-at, --evidence and --reason together.')
             evidence = {'at': utc(args.evidence_at), 'detail': args.evidence} if args.disposition else None
@@ -334,6 +628,32 @@ def quota_line(q):
     return text
 
 
+def _table_rows(data):
+    if data.get('groups') is not None:
+        cols = ['group', 'total', 'accepted_ever', 'completed', 'failed_execution', 'rejected',
+                'uncertain', 'active', 'failovers', 'rate_limits', 'capacity_rejections']
+        return cols, [[g.get(c) for c in cols] for g in data['groups']]
+    cols = ['run_id', 'account_alias', 'username', 'compute', 'phase', 'status', 'source_name', 'version', 'created_at']
+    return cols, [[r.get(c) for c in cols] for r in data.get('runs', [])]
+
+
+def _format_csv(data):
+    cols, rows = _table_rows(data)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator='\n')
+    writer.writerow(cols)
+    writer.writerows(rows)
+    return buf.getvalue().rstrip('\n')
+
+
+def _format_markdown(data):
+    cols, rows = _table_rows(data)
+    lines = ['| ' + ' | '.join(cols) + ' |', '| ' + ' | '.join('---' for _ in cols) + ' |']
+    for row in rows:
+        lines.append('| ' + ' | '.join('' if v is None else str(v) for v in row) + ' |')
+    return '\n'.join(lines)
+
+
 def human(data):
     ident = data.get('account') or {}
     lines = [f"{data['generated_at']}  {data['operation']}  {ident.get('username', '')}  {data['reason_code']}".strip()]
@@ -351,8 +671,12 @@ def human(data):
             details = {k: v for k, v in pool.items() if k not in ('occupied', 'limit', 'reserved', 'held', 'local_free') and v is not None}
             if details:
                 lines.append('  ' + json.dumps(details, ensure_ascii=True, default=str))
-    for key in ('history_filters', 'history_counts', 'matching_count', 'displayed_count', 'run', 'runs', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'errors', 'error'):
-        if key not in data or data[key] == []:
+    if len(data.get('accounts', [])) > 1:
+        for acc in data['accounts']:
+            c, g = acc['pools']['cpu'], acc['pools']['gpu']
+            lines.append(f"  account {acc['alias']} ({acc['username']}) enabled={acc['enabled']} draining={acc['draining']} CPU {c['occupied']}/{c['limit']} GPU {g['occupied']}/{g['limit']}")
+    for key in ('history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'checks', 'member_quota', 'member_quotas', 'events', 'run', 'runs', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'errors', 'error'):
+        if key not in data or data[key] in ([], None):
             continue
         if key == 'runs':
             lines.extend(describe_run(row) for row in data[key])
@@ -361,14 +685,14 @@ def human(data):
         else:
             lines.append(key + ': ' + json.dumps(data[key], ensure_ascii=True, default=str))
     if data.get('operation') == 'download' and 'summary' in data:
-        lines.append(f"destination: {data.get('destination')} (type={data.get('output_type')})")
+        lines.append(f"destination: {data.get('destination')} (type={data.get('output_type')}, layout={data.get('layout')})")
         if data.get('logs_dir'):
             lines.append(f"logs_dir: {data['logs_dir']}")
         if data.get('outputs_dir'):
             lines.append(f"outputs_dir: {data['outputs_dir']}")
         lines.append('summary: ' + json.dumps(data['summary'], ensure_ascii=True))
         for item in data.get('downloads', []):
-            lines.append(f"  {item['run_id']}  {item.get('source_name')}  v{item.get('version')}  logs={'ok' if item.get('logs') else 'none'}  outputs={'ok' if item.get('outputs') else 'none'}")
+            lines.append(f"  {item['run_id']}  {item.get('account_alias')}  {item.get('source_name')}  v{item.get('version')}  logs={'ok' if item.get('logs') else 'none'}  outputs={'ok' if item.get('outputs') else 'none'}")
     return '\n'.join(lines)
 
 
@@ -377,11 +701,13 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
     result = {'schema_version': 1, 'operation': None, 'account': None, 'run_id': None,
               'success': False, 'reason_code': 'OK'}
     exit_code = 0
+    fmt = 'text'
     try:
         parser = build_parser()
         if argv and argv[0] in parser._subparsers._group_actions[0].choices:
             result['operation'] = argv[0]
         args = parser.parse_args(argv)
+        fmt = getattr(args, 'format', 'text') or 'text'
         handle(args, root, adapter_factory, result)
         result['success'] = True
     except SystemExit as exc:  # argparse --help
@@ -393,5 +719,12 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
         result.update(reason_code='INTERNAL_ERROR', error='Unexpected internal failure; ledger state preserved.')
         exit_code = 1
     result['generated_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-    print(json.dumps(result, ensure_ascii=True, default=str) if '--json' in argv else human(result))
+    if '--json' in argv or fmt == 'json':
+        print(json.dumps(result, ensure_ascii=True, default=str))
+    elif fmt == 'csv' and exit_code == 0 and result.get('operation') in ('report', 'list', 'stats'):
+        print(_format_csv(result))
+    elif fmt == 'markdown' and exit_code == 0 and result.get('operation') in ('report', 'list', 'stats'):
+        print(_format_markdown(result))
+    else:
+        print(human(result))
     return exit_code

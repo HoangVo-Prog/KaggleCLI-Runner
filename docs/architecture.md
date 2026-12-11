@@ -6,13 +6,14 @@
 
 | Module | Responsibility |
 |---|---|
-| `__init__.py`, `__main__.py` | Package version (`1.1.0`) and `python -m kaggle_runner` entry point |
-| `cli.py` | Argument parsing, `default_root()` resolution (Windows/Linux), JSON/human output formatting |
+| `__init__.py`, `__main__.py` | `python -m kaggle_runner` entry point |
+| `cli.py` | Argument parsing, `default_root()`, fleet commands, text/JSON/CSV/Markdown output |
+| `credentials.py` | `validate_credential_ref` & `resolve_credential` (`env:`, `file:`, `keyring:`) |
 | `errors.py` | `RunnerError(code, message, exit_code, run_id)` |
-| `inputs.py` | Offline `.py` / `.ipynb` validation, attachment validation, canonical `fingerprint`, `kernel-metadata.json` |
-| `operations.py` | `Engine` orchestration: `verify`, `quota`, `submit`, `refresh`, `retrieve`, `recover`, `operator_identity` |
-| `kaggle.py` | `Adapter` and `_Transport` over `kagglesdk==0.1.38`: raw JSON handling, receipt classification, exact-version `reconcile`, atomic output/log writes |
-| `store.py` | SQLite ledger (`Store`), cross-platform `filelock`, atomic staging, pool/quota/backoff state machine |
+| `inputs.py` | Offline `.py` / `.ipynb` validation, attachments, canonical `fingerprint`, `kernel-metadata.json` |
+| `operations.py` | `Engine`: `submit_routed`, failover, `refresh_fleet`, `quota_fleet`, `download_fleet`, `recover` |
+| `kaggle.py` | `Adapter` & `_Transport` over `kagglesdk==0.1.38`: raw JSON, exact-version `reconcile`, atomic writes |
+| `store.py` | SQLite ledger (`schema_version=2`, `v1->v2` migration), `filelock`, `select_and_reserve`, fleet queries |
 
 Importing `kaggle_runner` or `kaggle_runner.kaggle` never reads credentials or imports `kaggle.api`.
 
@@ -22,11 +23,12 @@ Importing `kaggle_runner` or `kaggle_runner.kaggle` never reads credentials or i
 - **Linux / POSIX:** `$XDG_DATA_HOME/kaggle-cli-runner/` or `~/.local/share/kaggle-cli-runner/`
 
 Inside the state root:
-- `installation.id` + `installation` table: verified inside every transaction (`schema_version = 1`, `layout = 1`) to prevent split-brain or partial-copy state corruption.
-- `accounts`: `account_id` (UUID), `username`, `canonical` (lowercase, unique). Immutable via trigger.
+- `installation.id` + `installation` table: verified inside every transaction (`schema_version = 2`, `layout = 1`; `v1` ledgers migrate atomically on first open).
+- `accounts`: `account_id` (UUID), `username`, `canonical`, `alias`, `credential_ref`, `enabled`, `draining`, `priority`, `tags`.
 - `pools`: `(account_id, compute)` with `budget` (`0..5` CPU, `0..2` GPU), `generation`, capacity gate (`gated`, `retry_at`, `trial`), and `paused` fence.
-- `runs`: `run_id`, `account_id`, `compute`, `fingerprint`, `key`, `expected_slug`, `created_at`, `phase`, `revision`, `generation`, `payload` (JSON). Immutable identity trigger on core columns; partial index `active` over holding phases.
-- `events`: append-only audit log for run transitions, provider throttle (`PROVIDER_RATE_LIMIT`), GPU quota observations (`GPU_QUOTA_*`), fences, and operator findings.
+- `runs`: `run_id`, `account_id`, `compute`, `fingerprint`, `key`, `expected_slug`, `created_at`, `phase`, `revision`, `generation`, `payload`, `routing_mode`, `attempt_index`, `submitted_by`, `intent_group_id`.
+- `member_quotas`: optional per-member concurrency and weekly GPU budget caps (`max_cpu_holds`, `max_gpu_holds`, `weekly_gpu_seconds`).
+- `events`: append-only audit log for run transitions, routing selections/failovers, credential health, rate limits, GPU quota, fences, and operator findings.
 
 ## Concurrency & crash consistency
 

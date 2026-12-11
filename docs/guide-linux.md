@@ -120,7 +120,20 @@ kgr submit infer.ipynb --compute gpu \
 
 Inside Kaggle kernels, attached datasets mount under `/kaggle/input/datasets/OWNER/SLUG/` and models under `/kaggle/input/models/...`.
 
-## 7. WSL2 & headless notes
+## 7. Multi-account team pooling (`v2.0`)
+
+Add multiple Kaggle accounts with `env:` or `0600` `file:` credential references so `kgr submit` automatically picks free slots and fails over on capacity/quota/rate-limit rejections:
+
+```bash
+export KAGGLE_TOK_1="..." KAGGLE_TOK_2="..."
+kgr account add --owner user-a --alias team-a --credential-ref env:KAGGLE_TOK_1 --tag team
+kgr account add --owner user-b --alias team-b --credential-ref env:KAGGLE_TOK_2 --tag team
+kgr slots --cached
+kgr submit first-run/hello.py --compute cpu --key batch-01 --timeout-seconds 600 --json
+kgr stats --group-by account --format markdown
+```
+
+## 8. WSL2 & headless notes
 
 - **WSL2 users:** Do **not** point `XDG_DATA_HOME` to a `/mnt/c/...` Windows DrvFs path if you expect POSIX `fcntl.flock` / hardlink guarantees under heavy concurrency — keep the Linux ledger on the native ext4 filesystem (`~/.local/share/kaggle-cli-runner`) and do not share one SQLite ledger simultaneously between Windows and WSL2 processes.
 - **Headless / SSH sessions:** Set `USER` or `LOGNAME` (or rely on `pwd.getpwuid`) so `kgr recover --disposition ...` can record operator attribution.

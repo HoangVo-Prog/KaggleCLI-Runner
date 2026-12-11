@@ -18,6 +18,7 @@ import stat
 import tempfile
 from urllib.parse import urlsplit
 
+from .credentials import resolve_credential
 from .errors import RunnerError
 
 
@@ -331,6 +332,7 @@ class Adapter:
     def __init__(self, account):
         self.account_id = account['account_id']
         self.username = account['username']
+        self.credential_ref = account.get('credential_ref') or 'env:KAGGLE_API_TOKEN'
         self._api = None
         self.bind_provider_limits(lambda: None, lambda delay: None)
 
@@ -341,9 +343,7 @@ class Adapter:
     def verify(self):
         if self._api is not None:
             return self.username
-        token = os.environ.get('KAGGLE_API_TOKEN', '')
-        if not token or re.search(r'\s', token):
-            raise _error('TOKEN_REQUIRED', 3)
+        token = resolve_credential(self.credential_ref)
         from kagglesdk.security.services.oauth_service import OAuthClient, IntrospectTokenRequest
         from kagglesdk.kernels.services.kernels_api_service import KernelsApiClient
         client = _Transport(token, self._before_call, self._rate_limited)
