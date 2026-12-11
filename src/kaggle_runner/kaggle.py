@@ -243,7 +243,7 @@ def _parts(name):
     return parts
 
 
-def _destination(destination):
+def _validate_path(destination):
     path = Path(destination)
     if path.drive.startswith('\\\\') or (path.drive and not path.is_absolute()) or '..' in path.parts:
         raise _error('UNSAFE_PATH')
@@ -251,11 +251,31 @@ def _destination(destination):
     for part in path.parts[1:]:
         _parts(part)
     _no_links(path)
+    return path
+
+
+def _destination(destination):
+    path = _validate_path(destination)
     if path.exists():
         raise _error('FRESH_DESTINATION_REQUIRED')
     path.parent.mkdir(parents=True, exist_ok=True)
     _no_links(path)
     return path
+
+
+def prepare_download_root(destination):
+    """Validate and prepare a base directory for multi-type artifact downloads."""
+    try:
+        path = _validate_path(destination)
+        if path.exists() and not path.is_dir():
+            raise _error('UNSAFE_PATH')
+        path.mkdir(parents=True, exist_ok=True)
+        _no_links(path)
+        return path
+    except RunnerError:
+        raise
+    except (OSError, ValueError):
+        raise _error('UNSAFE_PATH') from None
 
 
 def save_log(destination, text):

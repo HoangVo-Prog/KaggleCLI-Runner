@@ -41,9 +41,10 @@ kgr submit train.py --compute cpu --key exp-001 --timeout-seconds 600 --json
 **4. Track status & download exact-version artifacts**
 
 ```bash
-kgr status --key exp-001                  # reconcile and show status
-kgr logs <run-id> --out ./run.log         # save exact-version log
-kgr output <run-id> --out ./output        # download exact-version outputs
+kgr status --key exp-001                        # reconcile and show status
+kgr logs <run-id> --out ./run.log               # save exact-version log
+kgr output <run-id> --out ./output              # download exact-version outputs
+kgr download --all --out ./artifacts            # batch-download logs/ and outputs/ separately
 ```
 
 For full walkthroughs (GPU notebooks, datasets, models, virtualenvs, WSL2), see [Linux Guide](docs/guide-linux.md) or [Windows Guide](docs/guide-windows.md).
@@ -73,6 +74,7 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 | `refresh` | Reconcile one run or all outstanding runs against Kaggle |
 | `logs` | Retrieve exact-version execution logs (`--out` saves to a new file) |
 | `output` | Download exact-version output files into a new directory |
+| `download` | Download logs (`logs/`) and output files (`outputs/`) separately for one or more runs |
 | `recover` | Reconcile an uncertain run, record an operator disposition, or fence/resume a pool |
 
 ## Documentation

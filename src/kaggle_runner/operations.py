@@ -270,11 +270,11 @@ class Engine:
                     stop = (code, exit_code)
         return issues
 
-    def retrieve(self, account, run, kind, destination=None):
+    def retrieve(self, account, run, kind, destination=None, _adapter=None):
         self._owner(account, run)
         if not run.get('version'):
             raise RunnerError('NO_VERSION', 'No attributable remote version is available.', 6)
-        adapter = self._adapter(account)
+        adapter = _adapter or self._adapter(account)
         if kind == 'logs':
             text = adapter.logs(run)
             if destination is None:
@@ -290,6 +290,73 @@ class Engine:
         manifest.update(ref=run['ref'], version=run['version'])
         self.store.record_artifact(account['account_id'], run['run_id'], kind, path, manifest)
         return manifest
+
+    def download(self, account, runs, destination, *, kind='all'):
+        """Download exact-version logs and output files into separated logs/ and outputs/ directories."""
+        if kind not in ('all', 'logs', 'files'):
+            raise RunnerError('INVALID_INPUT', 'Expected all, logs, or files.', 2)
+        from .kaggle import prepare_download_root
+        base = prepare_download_root(destination)
+        aid = account['account_id']
+        adapter = self._adapter(account) if runs else None
+        downloads, errors = [], []
+        logs_ok = outputs_ok = files_ok = 0
+        stop = None
+
+        def fail(rid, item_kind, exc):
+            nonlocal stop
+            errors.append({'account_id': aid, 'run_id': rid, 'kind': item_kind,
+                           'code': exc.code, 'message': exc.message, 'exit_code': exc.exit_code})
+            if exc.exit_code == 3 or exc.code in ('RATE_LIMIT', 'RATE_LIMITED'):
+                stop = (exc.code, exc.exit_code)
+
+        for run in runs:
+            self._owner(account, run)
+            rid = run['run_id']
+            item = {'run_id': rid, 'ref': run.get('ref'), 'version': run.get('version'),
+                    'source_name': run.get('source_name'), 'compute': run.get('compute'),
+                    'logs': None, 'outputs': None}
+            if stop:
+                errors.append({'account_id': aid, 'run_id': rid, 'kind': kind, 'code': stop[0],
+                               'message': 'Skipped after auth or rate-limit failure.',
+                               'exit_code': stop[1], 'skipped': True})
+                downloads.append(item)
+                continue
+            if kind in ('all', 'logs'):
+                try:
+                    manifest = self.retrieve(account, run, 'logs',
+                                             destination=base / 'logs' / f'{rid}.log', _adapter=adapter)
+                    item['logs'] = manifest
+                    logs_ok += 1
+                except RunnerError as exc:
+                    fail(rid, 'logs', exc)
+            if kind in ('all', 'files') and not stop:
+                try:
+                    manifest = self.retrieve(account, run, 'output',
+                                             destination=base / 'outputs' / rid, _adapter=adapter)
+                    item['outputs'] = manifest
+                    outputs_ok += 1
+                    files_payload = manifest.get('files', [])
+                    files_ok += len(files_payload['files']) if isinstance(files_payload, dict) else len(files_payload)
+                except RunnerError as exc:
+                    fail(rid, 'files', exc)
+            downloads.append(item)
+
+        return {
+            'destination': str(base),
+            'output_type': kind,
+            'logs_dir': str(base / 'logs') if kind in ('all', 'logs') else None,
+            'outputs_dir': str(base / 'outputs') if kind in ('all', 'files') else None,
+            'downloads': downloads,
+            'summary': {
+                'requested': len(runs),
+                'logs_downloaded': logs_ok,
+                'outputs_downloaded': outputs_ok,
+                'files_downloaded': files_ok,
+                'failed': len(errors),
+            },
+            'errors': errors,
+        }
 
     def recover(self, account, run, disposition=None, evidence=None, reason=None, evidence_at=None):
         self._owner(account, run)

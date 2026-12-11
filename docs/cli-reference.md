@@ -56,6 +56,7 @@ Reconciling inspection commands (`slots`, `report`, `list`, `status`, `refresh`)
 | `refresh` | if active runs | yes | yes (observations, phases) | no |
 | `logs` | yes | yes | yes, with `--out` | no |
 | `output` | yes | yes (incl. signed download) | yes (files, manifest) | no |
+| `download` | if matching runs exist | if matching runs exist | yes (files, manifests) | no |
 | `recover` | for reconciliation | for reconciliation | yes (phases, fences, findings) | no |
 
 No command cancels, deletes, edits, or automatically resubmits remote Kaggle kernels.
@@ -167,6 +168,28 @@ kgr output RUN_ID [--out DIRECTORY] [--json]
 ```
 
 Downloads all output files for the run's exact version into a **new** directory (defaults to `<state-dir>/runs/<account-id>/<run-id>/output`). Atomic staging ensures either every file is written or the destination is not created. Returns `retrieval: {path, files: {count, files: [{path, size, sha256}]}, ref, version}`.
+
+### `download`
+
+```text
+kgr download [RUN_ID ...] [--key KEY ...] [--type {all,logs,files}] --out DIRECTORY [--json]
+kgr download {--all | --compute {cpu,gpu} | --since TIME | --until TIME | --limit N} [--type {all,logs,files}] --out DIRECTORY [--json]
+```
+
+Downloads exact-version artifacts for one or more runs into two cleanly separated subdirectories under `--out`:
+
+- `logs/<run-id>.log`: execution log files (when `--type` is `all` or `logs`).
+- `outputs/<run-id>/...`: kernel output files (when `--type` is `all` or `files`).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `RUN_ID ...`, `--key KEY` | — | Explicit run(s) to download (repeatable; mutually exclusive with history filters) |
+| `--all` | false | Select attributed runs from history (default `--limit 10000`) |
+| `--compute`, `--since`, `--until`, `--limit` | none / `10` | Filter attributed runs from local history (same semantics as `report`) |
+| `--type` | `all` | `all` (both `logs/` and `outputs/`), `logs` (`logs/` only), or `files` (`outputs/` only) |
+| `--out` | required | Base output directory (created if missing; per-run targets still enforce `FRESH_DESTINATION_REQUIRED`) |
+
+Output includes `destination`, `output_type`, `logs_dir`, `outputs_dir`, `downloads[]`, `summary` (`requested`, `logs_downloaded`, `outputs_downloaded`, `files_downloaded`, `failed`), `partial`, and `errors`. Auth or `RATE_LIMIT` errors stop remaining downloads in the batch and report skipped runs in `errors`.
 
 ### `recover`
 

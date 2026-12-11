@@ -62,6 +62,16 @@ def build_parser():
         s = cmd(kind, 'retrieve exact-version ' + kind)
         s.add_argument('run_id')
         s.add_argument('--out', type=Path)
+    dl = cmd('download', 'download exact-version log files and output files for one or more runs')
+    dl.add_argument('run_ids', nargs='*')
+    dl.add_argument('--key', action='append', default=[], dest='keys')
+    dl.add_argument('--all', action='store_true', dest='all_runs', help='download matching attributed runs from history')
+    dl.add_argument('--compute', choices=['cpu', 'gpu'])
+    dl.add_argument('--since')
+    dl.add_argument('--until')
+    dl.add_argument('--limit', type=int)
+    dl.add_argument('--type', choices=['all', 'logs', 'files'], default='all', dest='output_type')
+    dl.add_argument('--out', type=Path, required=True)
     s = cmd('recover', 'reconcile one run or fence/resume a pool')
     target = s.add_mutually_exclusive_group(required=True)
     target.add_argument('run_id', nargs='?')
@@ -236,6 +246,42 @@ def handle(args, root, adapter_factory, result):
         submission_result(run)
     elif op in ('output', 'logs'):
         result['retrieval'] = engine().retrieve(account, run, op, destination=args.out)
+    elif op == 'download':
+        explicit = bool(args.run_ids or args.keys)
+        filtered = bool(args.all_runs or args.compute or args.since or args.until or args.limit is not None)
+        if explicit == filtered:
+            invalid('Specify run IDs / --key, or use --all / history filters (not both).')
+        runs, seen = [], set()
+        if explicit:
+            for rid in args.run_ids:
+                row = store.get(rid)
+                if row['account_id'] != aid:
+                    raise RunnerError('RUN_NOT_FOUND', 'No matching run in this account.', 2)
+                if row['run_id'] not in seen:
+                    seen.add(row['run_id'])
+                    runs.append(row)
+            for key in args.keys:
+                row = store.by_key(aid, key)
+                if not row:
+                    raise RunnerError('RUN_NOT_FOUND', 'No matching key in this account.', 2)
+                if row['run_id'] not in seen:
+                    seen.add(row['run_id'])
+                    runs.append(row)
+        else:
+            since, until = utc(args.since), utc(args.until)
+            limit = (10000 if args.all_runs else 10) if args.limit is None else args.limit
+            if limit < 0 or limit > 2**63 - 1 or (since and until and since > until):
+                invalid('Invalid history range or limit.')
+            rows = store.report(aid, since=since, until=until, compute=args.compute, limit=limit)['runs']
+            runs = [r for r in rows if r.get('version')]
+        if len(runs) == 1:
+            result['run_id'] = runs[0]['run_id']
+        dl_result = engine().download(account, runs, args.out, kind=args.output_type)
+        dl_errors = dl_result.pop('errors')
+        result.update(dl_result, partial=bool(dl_errors), errors=dl_errors)
+        if dl_errors:
+            e = next((err for err in dl_errors if err.get('exit_code') == 3), dl_errors[0])
+            raise RunnerError(e.get('code', 'DOWNLOAD_FAILED'), 'Some downloads failed; completed files were saved.', 3 if e.get('exit_code') == 3 else 7)
     elif op == 'recover':
         if args.pause or args.resume:
             if args.disposition:
@@ -314,6 +360,15 @@ def human(data):
             lines.append(describe_run(data[key]))
         else:
             lines.append(key + ': ' + json.dumps(data[key], ensure_ascii=True, default=str))
+    if data.get('operation') == 'download' and 'summary' in data:
+        lines.append(f"destination: {data.get('destination')} (type={data.get('output_type')})")
+        if data.get('logs_dir'):
+            lines.append(f"logs_dir: {data['logs_dir']}")
+        if data.get('outputs_dir'):
+            lines.append(f"outputs_dir: {data['outputs_dir']}")
+        lines.append('summary: ' + json.dumps(data['summary'], ensure_ascii=True))
+        for item in data.get('downloads', []):
+            lines.append(f"  {item['run_id']}  {item.get('source_name')}  v{item.get('version')}  logs={'ok' if item.get('logs') else 'none'}  outputs={'ok' if item.get('outputs') else 'none'}")
     return '\n'.join(lines)
 
 
