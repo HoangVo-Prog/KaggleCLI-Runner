@@ -126,6 +126,11 @@ def build_parser():
             s.add_argument('--max-queue-retries', type=int, default=2)
             s.add_argument('--poll-interval', type=float, default=15.0)
             s.add_argument('--no-resubmit', action='store_true')
+            s.add_argument('--download-out', type=Path)
+            s.add_argument('--download-type', choices=['all', 'logs', 'files'], default='all')
+            s.add_argument('--layout', choices=['flat', 'by-account'], default='flat')
+            s.add_argument('--manifest', action='store_true')
+            s.add_argument('--tail-log', type=int)
 
     for name in ('slots', 'report', 'list', 'stats'):
         help_text = {'slots': 'inspect current pools', 'stats': 'summarize fleet run analytics'}.get(name, 'inspect run history')
@@ -179,6 +184,11 @@ def build_parser():
     wt.add_argument('--max-queue-retries', type=int, default=2)
     wt.add_argument('--no-resubmit', action='store_true')
     wt.add_argument('--timeout', type=int, default=3600)
+    wt.add_argument('--download-out', type=Path)
+    wt.add_argument('--download-type', choices=['all', 'logs', 'files'], default='all')
+    wt.add_argument('--layout', choices=['flat', 'by-account'], default='flat')
+    wt.add_argument('--manifest', action='store_true')
+    wt.add_argument('--tail-log', type=int)
 
     for kind in ('output', 'logs'):
         s = cmd(kind, 'retrieve exact-version ' + kind)
@@ -222,6 +232,19 @@ def build_parser():
     au.add_argument('--since')
     au.add_argument('--until')
     au.add_argument('--limit', type=int, default=50)
+
+    cmd('info', 'offline environment, paths, contracts, and fleet summary for agents')
+    dr = cmd('doctor', 'verify runtime, ledger, credentials, and pool health')
+    dr.add_argument('--remote', action='store_true', help='also verify credentials remotely against Kaggle')
+    sc = cmd('schema', 'emit machine-readable CLI argument and envelope schema')
+    sc.add_argument('command', nargs='?', help='optional subcommand name')
+
+    ldg = cmd('ledger', 'maintain the local SQLite and lock store')
+    ldg_subs = ldg.add_subparsers(dest='ledger_op', required=True)
+    ldg_gc = ldg_subs.add_parser('gc', help='remove stale dispatch lock files for terminal runs')
+    ldg_gc.add_argument('--json', action='store_true', help='emit a JSON envelope')
+    ldg_gc.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    ldg_gc.add_argument('--dry-run', action='store_true')
     return p
 
 
@@ -306,18 +329,86 @@ def default_root(platform_name=None):
     return Path(home) / '.local' / 'share' / 'kaggle-cli-runner'
 
 
-def handle(args, root, adapter_factory, result):
+def _finalize_watch(args, store, eng, w, result):
+    if w['timed_out']:
+        return
+    dl_out = getattr(args, 'download_out', None)
+    tail_n = getattr(args, 'tail_log', None)
+    if tail_n is not None and (type(tail_n) is not int or tail_n < 0):
+        invalid('Tail lines must be a non-negative integer.')
+    downloadable = [r for r in w['runs'] if r.get('version') and r.get('status') != 'CANCELLED']
+    dl_errors = []
+    if dl_out is not None and downloadable:
+        dl_res = eng.download_fleet(
+            downloadable, dl_out, kind=args.download_type,
+            layout=args.layout, write_manifest=args.manifest,
+        )
+        dl_errors = dl_res.pop('errors', [])
+        result['download'] = dl_res
+        if dl_errors:
+            result.setdefault('errors', []).extend(dl_errors)
+            result['partial'] = True
+    if tail_n and tail_n > 0 and downloadable:
+        from .agent import tail_log_file, tail_log_text
+        dl_by_id = {d['run_id']: d for d in (result.get('download') or {}).get('downloads', [])}
+        tails = []
+        for r in downloadable:
+            rid = r['run_id']
+            try:
+                log_entry = (dl_by_id.get(rid) or {}).get('logs')
+                if isinstance(log_entry, dict) and log_entry.get('path') and Path(log_entry['path']).is_file():
+                    t = tail_log_file(Path(log_entry['path']), lines=tail_n)
+                else:
+                    acc = store.account(r['account_id'])
+                    ret = eng.retrieve(acc, r, 'logs', destination=None)
+                    t = tail_log_text(ret['text'], lines=tail_n)
+                t['run_id'] = rid
+            except RunnerError as exc:
+                t = {'run_id': rid, 'error': exc.code, 'message': exc.message}
+            tails.append(t)
+        if len(w['runs']) == 1 and tails:
+            result['log_tail'] = tails[0]
+        elif tails:
+            result['log_tails'] = tails
+    if dl_errors:
+        e = next((err for err in dl_errors if err.get('exit_code') == 3), dl_errors[0])
+        raise RunnerError(e.get('code', 'DOWNLOAD_FAILED'), 'Some watch downloads failed; completed files were saved.', 3 if e.get('exit_code') == 3 else 7)
+
+
+def handle(args, root, adapter_factory, result, *, parser=None, env_map=None):
     op = args.op
+    if op == 'schema':
+        from .agent import build_schema
+        result.update(build_schema(parser or build_parser(), args.command))
+        return
     if op in ('validate', 'submit'):
         from .inputs import prepare
         prepared = prepare(args.path, args.compute, args.dataset, args.model, args.timeout_seconds)
         if op == 'validate':
             result['input'] = {k: v for k, v in prepared.items() if k != 'body'}
             return
-    from .store import Store
+        if getattr(args, 'tail_log', None) is not None and (type(args.tail_log) is not int or args.tail_log < 0):
+            invalid('Tail lines must be a non-negative integer.')
     if root is None:
         root = default_root()
+    if op == 'info':
+        from .agent import build_info
+        result.update(build_info(root, env_file=getattr(args, 'env_file', None), env_map=env_map))
+        return
+    if op == 'doctor':
+        from .agent import run_doctor
+        report = run_doctor(root, env_file=getattr(args, 'env_file', None), remote=args.remote, adapter_factory=adapter_factory)
+        exit_override = report.pop('exit_code', 0)
+        result.update(report)
+        if exit_override:
+            raise RunnerError('DOCTOR_FAILED', 'Doctor checks found failing runtime, storage, or credential conditions.', exit_override)
+        return
+    from .store import Store
     store = Store(root)
+    if op == 'ledger':
+        if args.ledger_op == 'gc':
+            result['gc'] = store.gc_locks(dry_run=args.dry_run)
+        return
     if op == 'configure':
         account = store.configure(args.owner, args.cpu_limit, args.gpu_limit)
         result['account'] = account_info(account)
@@ -655,7 +746,8 @@ def handle(args, root, adapter_factory, result):
         result.update(run_id=settled['run_id'], run=run_view(settled, failed_over_from=failed_over))
         submission_result(settled)
         if args.watch and settled['phase'] == 'TRACKED':
-            w = engine().watch(
+            eng = engine()
+            w = eng.watch(
                 [settled['run_id']], poll_interval=args.poll_interval,
                 queue_timeout=args.queue_timeout, max_queue_retries=args.max_queue_retries,
                 resubmit=not args.no_resubmit,
@@ -665,6 +757,7 @@ def handle(args, root, adapter_factory, result):
             result.update(run_id=final_run['run_id'],
                           run=run_view(final_run, failed_over_from=failed_over),
                           watch={'queue_actions': w['queue_actions'], 'timed_out': w['timed_out']})
+            _finalize_watch(args, store, eng, w, result)
             if w['timed_out']:
                 raise RunnerError('WATCH_TIMEOUT', 'Watch timeout elapsed before run finished.', 5, run_id=final_run['run_id'])
     elif op == 'cancel':
@@ -707,7 +800,8 @@ def handle(args, root, adapter_factory, result):
             result['runs'] = []
             result.update(store.fleet_slots(account_ids=[a['account_id'] for a in store.accounts(tag=args.tag)] if not args.account else [store.account_by_ref(args.account)['account_id']]))
             return
-        w = engine().watch(
+        eng = engine()
+        w = eng.watch(
             target_ids, poll_interval=args.interval, queue_timeout=args.queue_timeout,
             max_queue_retries=args.max_queue_retries, resubmit=not args.no_resubmit, timeout=args.timeout,
         )
@@ -724,6 +818,7 @@ def handle(args, root, adapter_factory, result):
         else:
             seen_aids = list(dict.fromkeys(r['account_id'] for r in w['runs']))
             result.update(store.fleet_slots(account_ids=seen_aids))
+        _finalize_watch(args, store, eng, w, result)
         if w['timed_out']:
             raise RunnerError('WATCH_TIMEOUT', 'Watch timeout elapsed before all runs finished.', 5)
         if w['errors']:
@@ -886,7 +981,7 @@ def human(data):
         for acc in data['accounts']:
             c, g = acc['pools']['cpu'], acc['pools']['gpu']
             lines.append(f"  account {acc['alias']} ({acc['username']}) enabled={acc['enabled']} draining={acc['draining']} CPU {c['occupied']}/{c['limit']} GPU {g['occupied']}/{g['limit']}")
-    for key in ('history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'sync', 'checks', 'member_quota', 'member_quotas', 'events', 'queue_actions', 'cancelled_run', 'resubmitted_run', 'run', 'runs', 'watch', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'errors', 'error'):
+    for key in ('package', 'paths', 'fleet_summary', 'env_file_status', 'history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'sync', 'checks', 'summary', 'gc', 'member_quota', 'member_quotas', 'events', 'queue_actions', 'cancelled_run', 'resubmitted_run', 'run', 'runs', 'watch', 'download', 'log_tail', 'log_tails', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'next_action', 'errors', 'error'):
         if key not in data or data[key] in ([], None):
             continue
         if key == 'runs':
@@ -925,6 +1020,7 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
         result['operation'] = args.op
         fmt = getattr(args, 'format', 'text') or 'text'
         env_path = getattr(args, 'env_file', None)
+        env_map = None
         if env_path is not None:
             from .credentials import load_env_file
             env_map = load_env_file(env_path)
@@ -932,7 +1028,7 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
             for k, v in env_map.items():
                 if v:
                     os.environ[k] = v
-        handle(args, root, adapter_factory, result)
+        handle(args, root, adapter_factory, result, parser=parser, env_map=env_map)
         result['success'] = True
     except SystemExit as exc:  # argparse --help
         return int(exc.code or 0)
@@ -949,6 +1045,10 @@ def main(argv=None, *, root=None, adapter_factory=None) -> int:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = prev
+    from .agent import suggest_next_action
+    hint = suggest_next_action(result, exit_code)
+    if hint is not None:
+        result['next_action'] = hint
     result['generated_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     if '--json' in argv or fmt == 'json':
         print(json.dumps(result, ensure_ascii=True, default=str))

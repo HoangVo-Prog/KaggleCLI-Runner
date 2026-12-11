@@ -2,6 +2,22 @@
 
 All notable changes to KaggleCLI-Runner are recorded in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-11
+
+### Added
+
+- **Agent-Native CLI & Machine Contracts (`src/kaggle_runner/agent.py`):**
+  - `kgr info [--env-file PATH] [--json]`: 100% offline self-discovery returning package/runtime versions, Windows/Linux state paths, cached fleet summary, secret-free `.env` slot status, contracts, and exit codes without initializing an absent ledger.
+  - `kgr doctor [--env-file PATH] [--remote] [--json]`: non-destructive runtime, storage symlink/SQLite `quick_check`, credential presence (or `--remote` `IntrospectToken`), stuck run, pool restriction, and stale lock diagnostics with remediation commands.
+  - `kgr schema [COMMAND] [--json]`: parser-derived argument and envelope JSON schema introspection.
+  - Additive `next_action` hints on `--json` responses for capacity, quota, rate limit, auth, timeout, `UNCERTAIN` (`do_not_resubmit: true`), and `FINISHED/ERROR` recovery/debugging flows.
+  - `--download-out`, `--download-type`, `--layout`, `--manifest`, and context-safe `--tail-log N` (capped at `16 KB` UTF-8) on both `kgr watch` and `kgr submit --watch` for one-call submit → queue-guarded watch → download → inspectable log tail.
+  - `kgr ledger gc [--dry-run] [--json]` (`Store.gc_locks()`) to safely prune terminal `locks/dispatch-*.lock` files.
+- **Agent Context, Portable Skill Pack & Cross-OS CI:**
+  - Added root `AGENTS.md` + `CLAUDE.md` contracts and installable portable skill pack under `skills/kaggle-cli-runner/` (`SKILL.md` + `references/exit-codes.md` + `references/workflows.md`).
+  - Added `.github/workflows/ci.yml` running `tools/offline_tests.py` and `tools/verify_wheel.py` on both `ubuntu-latest` and `windows-latest`.
+  - Updated `docs/architecture.md` to reflect the 10-module `v2.2.0` architecture.
+
 ## [2.1.0] - 2026-12-11
 
 ### Added

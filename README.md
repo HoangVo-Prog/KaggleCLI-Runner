@@ -91,6 +91,10 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 | `download` | Batch-download `logs/` and `outputs/` separately across one or many accounts |
 | `recover` | Auto-routed run reconciliation/disposition, or per-account / fleet `--pause`/`--resume` |
 | `audit` | Query fleet routing, failover, queue retry, cancel, quota, throttle, and recovery events |
+| `info` | Offline self-discovery of paths, aliases, cached slots, contracts, and exit codes (for agents) |
+| `doctor` | Non-destructive check of Python/SDK, SQLite integrity, credentials, stuck runs, and locks |
+| `schema` | Emit machine-readable CLI argument and JSON envelope schema |
+| `ledger gc` | Safely prune stale `dispatch-*.lock` files for terminal runs (`--dry-run` supported) |
 
 *(All commands also accept opt-in `--env-file PATH` to load `.env` variables for that invocation only.)*
 
@@ -98,9 +102,9 @@ Every command accepts `--json` **after** the command name (`python -m kaggle_run
 
 - **Guides:** [Linux Guide](docs/guide-linux.md) · [Windows Guide](docs/guide-windows.md)
 - **Reference:** [CLI Reference](docs/cli-reference.md) · [Concepts & Lifecycle](docs/concepts.md) · [Troubleshooting](docs/troubleshooting.md)
-- **Engineering:** [Architecture](docs/architecture.md) · [Kaggle Behavior & Validation](docs/kaggle-behavior.md) · [Maintainers](docs/maintainers.md) · [Changelog](CHANGELOG.md)
+- **Engineering & Agents:** [Architecture](docs/architecture.md) · [Kaggle Behavior & Validation](docs/kaggle-behavior.md) · [Agent Contract (`AGENTS.md`)](AGENTS.md) · [Portable Skill](skills/kaggle-cli-runner/SKILL.md) · [Changelog](CHANGELOG.md)
 
-## Limitations (v2.1.0)
+## Limitations (v2.2.0)
 
 - Local SQLite pool is scoped to one host (distributed multi-laptop teams require a shared coordinator host/CI runner). Foreground CLI commands only.
 - Public + internet-enabled workloads only; cancelling (`kgr cancel`) uses `DeleteKernel` on `kgr`'s per-run slug so it removes remote kernel artifacts while freeing the concurrency slot (never auto-resubmits on `UNCERTAIN`).

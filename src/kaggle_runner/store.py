@@ -1309,3 +1309,36 @@ class Store:
                     'event': r['change'], 'evidence': ev,
                 })
             return rows
+
+    def gc_locks(self, *, dry_run=False):
+        """Remove stale dispatch-<run_id>.lock files belonging to non-active terminal runs."""
+        locks_dir = self.root / 'locks'
+        if not locks_dir.is_dir():
+            return {'scanned': 0, 'removed': [], 'skipped_active': [], 'skipped_busy': [], 'dry_run': bool(dry_run)}
+        with self._tx() as db:
+            active_ids = {r[0] for r in db.execute(f'SELECT run_id FROM runs WHERE phase IN {HOLD}').fetchall()}
+        scanned = 0
+        removed, skipped_active, skipped_busy = [], [], []
+        for entry in sorted(locks_dir.glob('dispatch-*.lock')):
+            scanned += 1
+            rid = entry.name[len('dispatch-'):-len('.lock')]
+            if rid in active_ids:
+                skipped_active.append(entry.name)
+                continue
+            if dry_run:
+                removed.append(entry.name)
+                continue
+            try:
+                with filelock(entry, wait=False):
+                    pass
+                entry.unlink(missing_ok=True)
+                removed.append(entry.name)
+            except (RunnerError, OSError):
+                skipped_busy.append(entry.name)
+        return {
+            'scanned': scanned,
+            'removed': removed,
+            'skipped_active': skipped_active,
+            'skipped_busy': skipped_busy,
+            'dry_run': bool(dry_run),
+        }

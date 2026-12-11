@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = {'__init__', '__main__', 'cli', 'credentials', 'errors', 'inputs', 'kaggle', 'operations', 'store'}
+MODULES = {'__init__', '__main__', 'agent', 'cli', 'credentials', 'errors', 'inputs', 'kaggle', 'operations', 'store'}
 
 
 def main():

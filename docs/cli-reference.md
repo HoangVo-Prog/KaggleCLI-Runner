@@ -1,6 +1,6 @@
 # CLI Reference
 
-Authoritative contract for the `kgr` CLI (`KaggleCLI-Runner` v2.0.0), derived from `src/kaggle_runner/cli.py`. Run `kgr COMMAND --help` for built-in usage text.
+Authoritative contract for the `kgr` CLI (`KaggleCLI-Runner` v2.2.0), derived from `src/kaggle_runner/cli.py`. Run `kgr COMMAND --help` or `kgr schema COMMAND --json` for built-in schemas.
 
 ## Invocation
 
@@ -64,6 +64,10 @@ Reconciling inspection commands (`slots`, `report`, `list`, `status`, `refresh`)
 | `cancel` | yes | yes (`DeleteKernel`, optional `SaveKernel`) | yes (`FINISHED/CANCELLED`, optional new hold) | only with `--resubmit` |
 | `watch` | yes | yes (poll `refresh` / `cancel` / `SaveKernel`) | yes | only on queue-timeout resubmit |
 | `audit` | no | no (always cached) | no | no |
+| `info` | no (reports `env_file` ref presence) | no (100% offline) | no (never creates ledger) | no |
+| `doctor` | checks refs locally; verify if `--remote` | only with `--remote` | no (never creates ledger) | no |
+| `schema` | no | no (100% offline) | no | no |
+| `ledger gc` | no | no | removes stale terminal locks | no |
 
 `kgr cancel` and queue-timeout protection (`watch` / `submit --watch`) never auto-resubmit `UNCERTAIN` outcomes.
 
@@ -127,7 +131,7 @@ Offline validation of `.py` (UTF-8, valid Python syntax via `compile`) or `.ipyn
 ### `submit`
 
 ```text
-kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--watch] [--queue-timeout S] [--max-queue-retries N] [--poll-interval S] [--no-resubmit] [--json]
+kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--watch] [--queue-timeout S] [--max-queue-retries N] [--poll-interval S] [--no-resubmit] [--download-out DIR] [--download-type {all,logs,files}] [--layout {flat,by-account}] [--manifest] [--tail-log N] [--json]
 ```
 
 Validates input, checks global `--key` replay (`by_key_any`), and atomically selects an eligible account with free slots (unless `--account` is pinned). Dispatches **one** public, internet-enabled workload (`--timeout-seconds` optional). Safely fails over to another eligible account on pre-dispatch auth/throttle errors or definite `REJECTED` codes (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`) unless `--no-failover` or `--account` is set. Never fails over on `UNCERTAIN` (exit `6`).
@@ -178,10 +182,10 @@ Cancels an active `TRACKED` run on Kaggle via `DeleteKernel` (freeing both the K
 ### `watch`
 
 ```text
-kgr watch (RUN_ID | --key KEY | --all) [--account ALIAS] [--tag TAG] [--interval S] [--queue-timeout S] [--max-queue-retries N] [--no-resubmit] [--timeout S] [--json]
+kgr watch (RUN_ID | --key KEY | --all) [--account ALIAS] [--tag TAG] [--interval S] [--queue-timeout S] [--max-queue-retries N] [--no-resubmit] [--timeout S] [--download-out DIR] [--download-type {all,logs,files}] [--layout {flat,by-account}] [--manifest] [--tail-log N] [--json]
 ```
 
-Polls active run(s) every `--interval` seconds (default `15`) until terminal completion or `--timeout` (`3600`). Any run still `QUEUED` for at least `--queue-timeout` seconds (default `300`, i.e., **5 minutes**; `0` disables) is cancelled via `DeleteKernel` and resubmitted on the **same account/slot** (up to `--max-queue-retries`, default `2`, unless `--no-resubmit` is passed). Runs in `RUNNING` are never cancelled by `--queue-timeout`.
+Polls active run(s) every `--interval` seconds (default `15`) until terminal completion or `--timeout` (`3600`). Any run still `QUEUED` for at least `--queue-timeout` seconds (default `300`, i.e., **5 minutes**; `0` disables) is cancelled via `DeleteKernel` and resubmitted on the **same account/slot** (up to `--max-queue-retries`, default `2`, unless `--no-resubmit` is passed). Runs in `RUNNING` are never cancelled by `--queue-timeout`. Adding `--download-out` and `--tail-log N` (capped at `16 KB`) automatically downloads separated artifacts and attaches bounded log tails upon completion (including `ERROR` runs for immediate debugging).
 
 ### `logs`
 
@@ -231,7 +235,21 @@ kgr recover --resume {cpu,gpu,all} [--account ALIAS | --all-accounts] --fenced-a
 kgr audit [--account ALIAS] [--event EVENT] [--run-id RUN_ID] [--since TIME] [--until TIME] [--limit N] [--json]
 ```
 
-Queries ledger audit events (`ROUTING_SELECTED`, `ROUTING_FAILOVER`, `CREDENTIAL_UNHEALTHY`, `PROVIDER_RATE_LIMIT`, `GPU_QUOTA_EXHAUSTED`, `FENCED`, `RESUMED`, `OPERATOR_FINDING`, `ACCOUNT_ADDED`, `ACCOUNT_ROTATED`, `ACCOUNT_DRAINED`) without exposing credentials.
+Queries ledger audit events (`ROUTING_SELECTED`, `ROUTING_FAILOVER`, `CREDENTIAL_UNHEALTHY`, `PROVIDER_RATE_LIMIT`, `GPU_QUOTA_EXHAUSTED`, `FENCED`, `RESUMED`, `OPERATOR_FINDING`, `ACCOUNT_ADDED`, `ACCOUNT_ROTATED`, `ACCOUNT_DRAINED`, `CANCELLED`, `QUEUE_TIMEOUT_RESUBMIT`, `RESUBMITTED`) without exposing credentials.
+
+### `info`, `doctor`, `schema`, and `ledger gc`
+
+```text
+kgr [--env-file PATH] info [--json]
+kgr [--env-file PATH] doctor [--remote] [--json]
+kgr schema [COMMAND] [--json]
+kgr ledger gc [--dry-run] [--json]
+```
+
+- `info`: Offline self-discovery of package metadata, `ledger_root`, fleet counts/aliases, `.env` slot registration status (no secret values), contracts, and exit codes; never initializes an absent ledger.
+- `doctor`: Non-destructive checks of Python/SDK versions, symlink-free storage root, SQLite `quick_check`, local credential refs (or remote `IntrospectToken` with `--remote`), stuck `UNCERTAIN` runs, restricted pools, and stale locks.
+- `schema`: Introspects `build_parser()` to emit argument specifications and JSON envelope contracts.
+- `ledger gc`: Unlinks `0`-byte `locks/dispatch-*.lock` files for terminal runs (`--dry-run` previews without deleting).
 
 ## Run, pool, and quota fields
 
