@@ -128,6 +128,57 @@ class Engine:
     def submit_routed(self, prepared, *, key=None, account_ref=None, tag=None, strategy='balanced',
                       failover=True, submitted_by=None, _intent_group_id=None, _start_attempt=1,
                       _routing_mode=None, _preloaded_adapters=None):
+        """Route and dispatch. Private runs (submit --api) are pinned, never fail over, and are verified private."""
+        self._guard_api_datasets(prepared)
+        private = prepared.get('private') is True
+        if private and (account_ref is None or failover):
+            raise RunnerError('INVALID_INPUT', 'Private API runs must be pinned to the API dataset account '
+                                               'without failover.', 2)
+        winner, settled, failed_over = self._submit_routed(
+            prepared, key=key, account_ref=account_ref, tag=tag, strategy=strategy, failover=failover,
+            submitted_by=submitted_by, _intent_group_id=_intent_group_id, _start_attempt=_start_attempt,
+            _routing_mode=_routing_mode, _preloaded_adapters=_preloaded_adapters)
+        if private and settled.get('phase') == 'TRACKED':
+            settled = self._verify_private_kernel(winner, settled)
+        return winner, settled, failed_over
+
+    def _guard_api_datasets(self, prepared):
+        """A registered API dataset may only ever be attached to the private run it was verified for."""
+        registered = {r['ref'] for r in self.store.api_datasets()}
+        attached = {d.lower() for d in prepared.get('datasets') or ()}
+        own = (prepared.get('api_dataset') or '').lower()
+        stray = (attached & registered) - {own}
+        if stray and not own:
+            raise RunnerError('SECRET_DATASET_REQUIRES_API', 'An API-key dataset can only be attached to a private '
+                                                             'run: use kgr submit --api.', 2)
+        if stray:
+            raise RunnerError('SECRET_DATASET_CONFLICT', 'Attach exactly one API-key dataset per private run.', 2)
+
+    def _verify_private_kernel(self, account, run):
+        """After acceptance, confirm Kaggle reports the kernel private. A public one is deleted at once (exit 9)."""
+        aid = account['account_id']
+        adapter = self._adapter(account)
+        try:
+            private = adapter.kernel_visibility(run)
+        except RunnerError as exc:
+            self.store.record_routing_event(aid, 'VISIBILITY_UNVERIFIED', run['compute'], run['run_id'], {'code': exc.code})
+            return {**run, 'visibility_verified': False}
+        if private:
+            return {**run, 'visibility_verified': True}
+        self.store.record_routing_event(aid, 'VISIBILITY_MISMATCH', run['compute'], run['run_id'], {'ref': run.get('ref')})
+        deleted = False
+        try:
+            self.cancel(account, run['run_id'], reason='private run reported public', _adapter=adapter)
+            deleted = True
+        except RunnerError:
+            pass
+        raise RunnerError('VISIBILITY_MISMATCH', 'Kaggle reported the private run as public' +
+                          (' and it was deleted' if deleted else ' and it could NOT be deleted; delete it on Kaggle now') +
+                          '. Revoke and rotate the keys in its API dataset.', 9, run_id=run['run_id'])
+
+    def _submit_routed(self, prepared, *, key=None, account_ref=None, tag=None, strategy='balanced',
+                       failover=True, submitted_by=None, _intent_group_id=None, _start_attempt=1,
+                       _routing_mode=None, _preloaded_adapters=None):
         """Select an eligible account with a free slot, reserve, dispatch, and safely fail over on definite rejections."""
         if key is not None:
             if not isinstance(key, str) or not key.strip() or len(key) > 200:
@@ -306,6 +357,7 @@ class Engine:
                 'sha256': prepared['sha256'], 'fingerprint': prepared['fingerprint'],
                 'timeout_seconds': prepared['timeout_seconds'], 'run_id': rid,
                 'expected_slug': slug, 'key': key, 'metadata': meta, 'snapshot': snap,
+                **({'api_dataset': prepared['api_dataset']} if prepared.get('api_dataset') else {}),
             }
         base = {'fingerprint': prepared['fingerprint'], 'run_id': rid, 'expected_slug': slug,
                 'key': key, 'by_account': templates}
@@ -316,6 +368,10 @@ class Engine:
         )
 
     def submit(self, account, prepared, key=None):
+        """Single-account public dispatch (tests and legacy callers). Private runs use submit_routed."""
+        if prepared.get('private') is True:
+            raise RunnerError('INVALID_INPUT', 'Private API runs must use routed submission.', 2)
+        self._guard_api_datasets(prepared)
         aid = account['account_id']
         if key is not None:
             if not isinstance(key, str) or not key.strip() or len(key) > 200:
@@ -742,7 +798,14 @@ class Engine:
             'timeout_seconds': run.get('timeout_seconds'),
             'sha256': run['sha256'],
             'fingerprint': run['fingerprint'],
+            'private': meta.get('is_private') is True,
+            'api_dataset': run.get('api_dataset'),
         }
+        if prepared['private'] is not (prepared['api_dataset'] is not None):
+            raise RunnerError('INVALID_MANIFEST', 'Run visibility and API dataset disagree.', 10)
+        if prepared['api_dataset']:
+            from .apidata import ApiDatasets
+            ApiDatasets(self.store, self).verify_for_run(account, prepared['api_dataset'])  # never resubmit blind
         next_attempt = (run.get('attempt_index') or 1) + 1
         intent_group = run.get('intent_group_id') or run['run_id']
         new_key = key if key is not None else self._derived_retry_key(run.get('key'), next_attempt)

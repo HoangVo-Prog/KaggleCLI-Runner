@@ -14,7 +14,8 @@
 | `inputs.py` | Offline `.py` / `.ipynb` validation, attachments, canonical `fingerprint`, `kernel-metadata.json` |
 | `operations.py` | `Engine`: `submit_routed`, failover, `refresh_fleet`, `quota_fleet`, `download_fleet`, `cancel`, `watch`, `recover` |
 | `kaggle.py` | `Adapter` & `_Transport` over `kagglesdk==0.1.38`: raw JSON, exact-version `reconcile`, `DeleteKernel`, atomic writes |
-| `store.py` | SQLite ledger (`schema_version=2`, `v1->v2` migration), `filelock`, `select_and_reserve`, `mark_cancelled`, `gc_locks` |
+| `apidata.py` | `ApiDatasets`: strict key-file validation, private dataset create/register/check/remove, `verify_for_run` for private resubmits |
+| `store.py` | SQLite ledger (`schema_version=3`, `v1->v2->v3` migrations, `api_datasets`), `filelock`, `select_and_reserve`, `mark_cancelled`, `gc_locks` |
 
 Importing `kaggle_runner` or `kaggle_runner.kaggle` never reads credentials or imports `kaggle.api`.
 

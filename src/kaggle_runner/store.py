@@ -45,7 +45,16 @@ def _storage_io():
 HOLD = "('RESERVED','DISPATCHING','UNCERTAIN','TRACKED')"
 MAX = {'cpu': 5, 'gpu': 2}
 QUOTA_FRESH_SECONDS = 300  # cached GPU quota observation age reported as fresh
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+# Private datasets that hold caller API keys. References and fingerprints only, never contents.
+API_DATASETS_DDL = """CREATE TABLE IF NOT EXISTS api_datasets(account_id TEXT NOT NULL REFERENCES accounts(account_id),
+ ref TEXT NOT NULL, origin TEXT NOT NULL CHECK(origin IN ('created','external')), fingerprint TEXT,
+ files TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL CHECK(state IN ('CREATING','READY','EXPOSED')),
+ created_at TEXT NOT NULL, verified_at TEXT, PRIMARY KEY(account_id,ref),
+ CHECK((origin='created') = (fingerprint IS NOT NULL)));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_datasets_created ON api_datasets(account_id,fingerprint) WHERE origin='created';
+CREATE INDEX IF NOT EXISTS idx_api_datasets_ref ON api_datasets(ref);
+"""
 SCHEMA = f"""
 CREATE TABLE installation(id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, layout INTEGER NOT NULL);
 CREATE TABLE accounts(account_id TEXT PRIMARY KEY, username TEXT NOT NULL, canonical TEXT UNIQUE NOT NULL,
@@ -83,7 +92,7 @@ CREATE INDEX ambiguity ON runs(account_id,fingerprint,phase);
 CREATE INDEX history ON runs(account_id,created_at DESC,run_id DESC);
 CREATE INDEX pool_history ON runs(account_id,compute,created_at DESC,run_id DESC);
 CREATE INDEX run_events ON events(account_id,run_id,sequence);
-"""
+""" + API_DATASETS_DDL
 
 
 def now():
@@ -178,10 +187,12 @@ class Store:
                 with self._connection() as db:
                     db.execute('BEGIN IMMEDIATE')
                     inst = db.execute('SELECT schema_version, layout FROM installation WHERE id=?', (self.identity,)).fetchone()
-                    if not inst or inst['layout'] != 1 or inst['schema_version'] not in (1, SCHEMA_VERSION):
+                    if not inst or inst['layout'] != 1 or inst['schema_version'] not in (1, 2, SCHEMA_VERSION):
                         raise RunnerError('STORAGE_INTEGRITY', 'Installation identity or version mismatch.', 10)
                     if inst['schema_version'] == 1:
                         self._migrate_v1_to_v2(db)
+                    if inst['schema_version'] in (1, 2):
+                        self._migrate_v2_to_v3(db)
                     db.commit()
 
     @staticmethod
@@ -209,6 +220,13 @@ class Store:
         db.execute('CREATE TABLE IF NOT EXISTS member_quotas(member TEXT PRIMARY KEY, max_cpu_holds INTEGER, max_gpu_holds INTEGER, weekly_gpu_seconds REAL)')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_alias ON accounts(alias) WHERE alias IS NOT NULL')
         db.execute('CREATE INDEX IF NOT EXISTS idx_runs_key ON runs(key) WHERE key IS NOT NULL')
+        db.execute('UPDATE installation SET schema_version=2')
+
+    @staticmethod
+    def _migrate_v2_to_v3(db):
+        for statement in API_DATASETS_DDL.split(';'):
+            if statement.strip():
+                db.execute(statement)
         db.execute('UPDATE installation SET schema_version=?', (SCHEMA_VERSION,))
 
     @contextmanager
@@ -557,6 +575,8 @@ class Store:
             aid = acc['account_id']
             if db.execute('SELECT 1 FROM runs WHERE account_id=? LIMIT 1', (aid,)).fetchone():
                 raise RunnerError('ACCOUNT_IN_USE', 'Account has historical or active runs; disable or drain it instead.', 5)
+            if db.execute('SELECT 1 FROM api_datasets WHERE account_id=? LIMIT 1', (aid,)).fetchone():
+                raise RunnerError('ACCOUNT_IN_USE', 'Account has registered API datasets; run kgr api remove first.', 5)
             db.execute('DELETE FROM events WHERE account_id=?', (aid,))
             db.execute('DELETE FROM pools WHERE account_id=?', (aid,))
             db.execute('DELETE FROM accounts WHERE account_id=?', (aid,))
@@ -784,7 +804,7 @@ class Store:
             if p['trial'] or p['retry_at'] > t:
                 raise RunnerError('CAPACITY_GATE','Pool capacity gate is closed.',4)
             gen += 1
-        payload = {k:run[k] for k in ('source_name','sha256','metadata','timeout_seconds','kind','adapter_version','shape') if k in run}
+        payload = {k:run[k] for k in ('source_name','sha256','metadata','timeout_seconds','kind','adapter_version','shape','api_dataset') if k in run}
         acc_row = db.execute('SELECT username, alias, canonical FROM accounts WHERE account_id=?', (a,)).fetchone()
         payload.update(snapshot=str(run['snapshot']), username=acc_row['username'],
                        account_alias=acc_row['alias'] or acc_row['canonical'],
@@ -1056,61 +1076,13 @@ class Store:
             if not candidates:
                 return None, None, {'reasons': ['NO_ELIGIBLE_ACCOUNT'], 'recheck_accounts': [], 'candidates': []}
 
-            t = now()
-            eligible, reasons, recheck_accounts, diag_candidates = [], [], [], []
-            for acc in candidates:
-                aid = acc['account_id']
-                p = self._pool(db, aid, compute)
-                ps = self._pool_slots(db, aid, compute)
-                throttle = self._provider_throttle(db, aid)
-                quota = self._gpu_quota(db, aid) if compute == 'gpu' else None
-                ambig = db.execute(
-                    "SELECT phase FROM runs WHERE account_id=? AND fingerprint=? AND phase IN ('UNCERTAIN','DISPATCHING') LIMIT 1",
-                    (aid, run_template['fingerprint'])).fetchone()
-                skip = None
-                if ambig:
-                    skip = 'DISPATCH_IN_PROGRESS' if ambig['phase'] == 'DISPATCHING' else 'UNRESOLVED_INTENT'
-                elif throttle and throttle['active']:
-                    skip = 'RATE_LIMIT'
-                elif compute == 'gpu' and quota['availability'] == 'exhausted':
-                    skip = 'GPU_QUOTA_EXHAUSTED'
-                    if quota['recheck_due']:
-                        recheck_accounts.append(acc)
-                elif p['paused']:
-                    skip = 'POOL_PAUSED'
-                elif not ps['local_free']:
-                    skip = 'LOCAL_CAPACITY'
-                elif p['gated'] and (p['trial'] or p['retry_at'] > t):
-                    skip = 'CAPACITY_GATE'
-
-                last_disp = db.execute('SELECT max(created_at) FROM runs WHERE account_id=?', (aid,)).fetchone()[0] or ''
-                diag_candidates.append({
-                    'alias': acc['alias'], 'local_free': ps['local_free'], 'gated': bool(p['gated']),
-                    'gpu_remaining': quota['remaining_seconds'] if quota else None, 'skip': skip,
-                })
-                if skip:
-                    reasons.append(skip)
-                    continue
-
-                quota_rank = 0
-                if compute == 'gpu':
-                    rem = quota['remaining_seconds']
-                    quota_rank = (0, -(rem or 0.0)) if quota['availability'] == 'available' else (1, 0.0)
-                if strategy == 'pack':
-                    free_key = ps['local_free']
-                elif strategy == 'least-used':
-                    free_key = ps['held']
-                else:
-                    free_key = -ps['local_free']
-                rank = (1 if p['gated'] else 0, -acc['priority'], quota_rank, free_key, last_disp, acc['alias'])
-                eligible.append((rank, acc))
-
+            eligible, reasons, recheck_accounts, diag_candidates = self._rank_candidates(
+                db, compute, candidates, strategy, run_template['fingerprint'])
             if not eligible:
                 return None, None, {'reasons': reasons or ['LOCAL_CAPACITY'], 'recheck_accounts': recheck_accounts,
                                     'candidates': diag_candidates}
 
-            eligible.sort(key=lambda item: item[0])
-            winner = eligible[0][1]
+            winner = eligible[0]
             selected_template = (run_template.get('by_account') or {}).get(winner['account_id'], run_template)
             run_payload = dict(selected_template, compute=compute, routing_mode=routing_mode,
                                attempt_index=attempt_index, submitted_by=submitted_by, intent_group_id=intent_group_id)
@@ -1119,6 +1091,224 @@ class Store:
                         json.dumps({'strategy': strategy, 'mode': routing_mode, 'attempt': attempt_index,
                                     'winner': winner['alias'], 'candidates': diag_candidates}))
             return winner, stored, {'reasons': reasons, 'recheck_accounts': [], 'candidates': diag_candidates}
+
+    def _rank_candidates(self, db, compute, candidates, strategy, fingerprint=None):
+        """Eligible accounts best-first for one pool, with skip reasons. Read-only; shared by routing."""
+        t = now()
+        eligible, reasons, recheck_accounts, diag_candidates = [], [], [], []
+        for acc in candidates:
+            aid = acc['account_id']
+            p = self._pool(db, aid, compute)
+            ps = self._pool_slots(db, aid, compute)
+            throttle = self._provider_throttle(db, aid)
+            quota = self._gpu_quota(db, aid) if compute == 'gpu' else None
+            ambig = fingerprint is not None and db.execute(
+                "SELECT phase FROM runs WHERE account_id=? AND fingerprint=? AND phase IN ('UNCERTAIN','DISPATCHING') LIMIT 1",
+                (aid, fingerprint)).fetchone()
+            skip = None
+            if ambig:
+                skip = 'DISPATCH_IN_PROGRESS' if ambig['phase'] == 'DISPATCHING' else 'UNRESOLVED_INTENT'
+            elif throttle and throttle['active']:
+                skip = 'RATE_LIMIT'
+            elif compute == 'gpu' and quota['availability'] == 'exhausted':
+                skip = 'GPU_QUOTA_EXHAUSTED'
+                if quota['recheck_due']:
+                    recheck_accounts.append(acc)
+            elif p['paused']:
+                skip = 'POOL_PAUSED'
+            elif not ps['local_free']:
+                skip = 'LOCAL_CAPACITY'
+            elif p['gated'] and (p['trial'] or p['retry_at'] > t):
+                skip = 'CAPACITY_GATE'
+
+            last_disp = db.execute('SELECT max(created_at) FROM runs WHERE account_id=?', (aid,)).fetchone()[0] or ''
+            diag_candidates.append({
+                'alias': acc['alias'], 'local_free': ps['local_free'], 'gated': bool(p['gated']),
+                'gpu_remaining': quota['remaining_seconds'] if quota else None, 'skip': skip,
+            })
+            if skip:
+                reasons.append(skip)
+                continue
+
+            quota_rank = 0
+            if compute == 'gpu':
+                rem = quota['remaining_seconds']
+                quota_rank = (0, -(rem or 0.0)) if quota['availability'] == 'available' else (1, 0.0)
+            if strategy == 'pack':
+                free_key = ps['local_free']
+            elif strategy == 'least-used':
+                free_key = ps['held']
+            else:
+                free_key = -ps['local_free']
+            rank = (1 if p['gated'] else 0, -acc['priority'], quota_rank, free_key, last_disp, acc['alias'])
+            eligible.append((rank, acc))
+        eligible.sort(key=lambda item: item[0])
+        return [acc for _, acc in eligible], reasons, recheck_accounts, diag_candidates
+
+    def rank_accounts(self, compute, *, strategy='balanced'):
+        """Read-only: enabled accounts with a usable slot in this pool, best first. Reserves nothing."""
+        if compute not in MAX:
+            raise RunnerError('INVALID_INPUT', 'Compute must be cpu or gpu.', 2)
+        with self._tx() as db:
+            candidates = [self._decode_account(r) for r in db.execute(
+                'SELECT * FROM accounts WHERE enabled=1 AND draining=0 ORDER BY priority DESC, rowid ASC').fetchall()]
+            if not candidates:
+                raise RunnerError('NOT_CONFIGURED', 'No enabled accounts configured.', 2)
+            eligible, reasons, _, diag = self._rank_candidates(db, compute, candidates, strategy)
+            return eligible, reasons, diag
+
+    # API datasets: private Kaggle datasets holding caller API keys (references only).
+    @staticmethod
+    def _api_row(row):
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            files = json.loads(d['files'])
+            if not isinstance(files, list):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise RunnerError('STORAGE_INTEGRITY', 'Invalid API dataset record.', 10) from None
+        d['files'] = files
+        return d
+
+    def api_datasets(self, account_id=None, ref=None):
+        sql, params = 'SELECT * FROM api_datasets WHERE 1=1', []
+        if account_id is not None:
+            sql += ' AND account_id=?'; params.append(account_id)
+        if ref is not None:
+            sql += ' AND ref=?'; params.append(ref.lower())
+        with self._tx() as db:
+            return [self._api_row(r) for r in db.execute(sql + ' ORDER BY created_at, ref', params).fetchall()]
+
+    def api_dataset(self, account_id, ref):
+        with self._tx() as db:
+            return self._api_row(db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?',
+                                            (account_id, ref.lower())).fetchone())
+
+    def api_dataset_by_fingerprint(self, account_id, fingerprint):
+        with self._tx() as db:
+            return self._api_row(db.execute("SELECT * FROM api_datasets WHERE account_id=? AND fingerprint=? "
+                                            "AND origin='created'", (account_id, fingerprint)).fetchone())
+
+    def begin_api_dataset(self, account_id, ref, fingerprint, files):
+        """Record creation intent before any remote call, so a crash leaves a resumable CREATING row."""
+        with self._tx(True) as db:
+            self._find_account(db, account_id)
+            row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref.lower())).fetchone()
+            if row is None:
+                db.execute("INSERT INTO api_datasets(account_id,ref,origin,fingerprint,files,state,created_at) "
+                           "VALUES(?,?,'created',?,?,'CREATING',?)",
+                           (account_id, ref.lower(), fingerprint, json.dumps(files), now()))
+                self._event(db, account_id, 'API_DATASET_CREATING', evidence=json.dumps({'ref': ref.lower()}))
+                row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref.lower())).fetchone()
+            elif row['origin'] != 'created' or row['fingerprint'] != fingerprint:
+                raise RunnerError('API_DATASET_CONFLICT', 'Dataset reference already registered with different content.', 5)
+            return self._api_row(row)
+
+    def mark_api_dataset_ready(self, account_id, ref, *, origin='created', fingerprint=None, files=None,
+                               existing_only=False):
+        """Record a remotely verified private, ready dataset (insert external rows, promote created rows).
+
+        existing_only=True never inserts: a row removed concurrently stays removed.
+        An EXPOSED row is never promoted back to READY.
+        """
+        with self._tx(True) as db:
+            self._find_account(db, account_id)
+            ref = ref.lower()
+            row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref)).fetchone()
+            t = now()
+            if row is None and existing_only:
+                raise RunnerError('API_DATASET_NOT_FOUND', 'API dataset was removed concurrently.', 2)
+            if row is not None and row['state'] == 'EXPOSED':
+                raise RunnerError('API_DATASET_EXPOSED', 'Dataset was exposed publicly; remove it and rotate its keys.', 9)
+            if row is None:
+                db.execute('INSERT INTO api_datasets(account_id,ref,origin,fingerprint,files,state,created_at,verified_at) '
+                           "VALUES(?,?,?,?,?,'READY',?,?)",
+                           (account_id, ref, origin, fingerprint if origin == 'created' else None,
+                            json.dumps(files or []), t, t))
+                change = 'API_DATASET_READY' if origin == 'created' else 'API_DATASET_REGISTERED'
+            else:
+                db.execute("UPDATE api_datasets SET state='READY', verified_at=? WHERE account_id=? AND ref=?",
+                           (t, account_id, ref))
+                change = 'API_DATASET_READY' if row['state'] != 'READY' else 'API_DATASET_VERIFIED'
+            self._event(db, account_id, change, evidence=json.dumps({'ref': ref}))
+            return self._api_row(db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?',
+                                            (account_id, ref)).fetchone())
+
+    def set_api_dataset_creating(self, account_id, ref):
+        """Update-only: a READY row whose remote dataset vanished goes back to CREATING before re-creation."""
+        with self._tx(True) as db:
+            ref = ref.lower()
+            row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref)).fetchone()
+            if row is None:
+                raise RunnerError('API_DATASET_NOT_FOUND', 'API dataset was removed concurrently.', 2)
+            if row['state'] == 'EXPOSED':
+                raise RunnerError('API_DATASET_EXPOSED', 'Dataset was exposed publicly; remove it and rotate its keys.', 9)
+            db.execute("UPDATE api_datasets SET state='CREATING' WHERE account_id=? AND ref=?", (account_id, ref))
+            self._event(db, account_id, 'API_DATASET_CREATING', evidence=json.dumps({'ref': ref, 'recreate': True}))
+            return self._api_row(db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?',
+                                            (account_id, ref)).fetchone())
+
+    def record_api_dataset_exposed(self, account_id, ref, *, deleted, delete_error=None, origin='created',
+                                   fingerprint=None, files=None, track=True):
+        """A dataset meant to hold keys was public. Keep (or create) an EXPOSED row even after a confirmed delete:
+        the keys leaked, so the same files must never be re-uploaded until the user runs kgr api remove."""
+        with self._tx(True) as db:
+            self._find_account(db, account_id)
+            ref = ref.lower()
+            row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref)).fetchone()
+            if row is None and track:
+                db.execute("INSERT INTO api_datasets(account_id,ref,origin,fingerprint,files,state,created_at) "
+                           "VALUES(?,?,?,?,?,'EXPOSED',?)",
+                           (account_id, ref, origin, fingerprint if origin == 'created' else None,
+                            json.dumps(files or []), now()))
+            elif row is not None:
+                db.execute("UPDATE api_datasets SET state='EXPOSED' WHERE account_id=? AND ref=?", (account_id, ref))
+            self._event(db, account_id, 'API_DATASET_NOT_PRIVATE',
+                        evidence=json.dumps({'ref': ref, 'deleted': bool(deleted), 'delete_error': delete_error}))
+
+    def api_dataset_in_use(self, account_id, ref):
+        """Active (held) private runs on this account that attach the API dataset."""
+        with self._tx() as db:
+            return self._api_dataset_users(db, account_id, ref)
+
+    @staticmethod
+    def _api_dataset_users(db, account_id, ref):
+        users = []
+        for row in db.execute(f'SELECT run_id,payload FROM runs WHERE account_id=? AND phase IN {HOLD}', (account_id,)):
+            try:
+                attached = json.loads(row['payload']).get('api_dataset')
+            except (TypeError, ValueError, AttributeError):
+                raise RunnerError('STORAGE_INTEGRITY', 'Invalid run payload.', 10) from None
+            if isinstance(attached, str) and attached.lower() == ref.lower():
+                users.append(row['run_id'])
+        return users
+
+    def remove_api_dataset(self, account_id, ref):
+        with self._tx(True) as db:
+            ref = ref.lower()
+            row = db.execute('SELECT * FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref)).fetchone()
+            if row is None:
+                raise RunnerError('API_DATASET_NOT_FOUND', 'No registered API dataset matches.', 2)
+            if row['state'] != 'EXPOSED' and self._api_dataset_users(db, account_id, ref):
+                raise RunnerError('API_DATASET_IN_USE', 'Active private runs use this API dataset; cancel or wait '
+                                                        'for them first.', 5)
+            db.execute('DELETE FROM api_datasets WHERE account_id=? AND ref=?', (account_id, ref))
+            self._event(db, account_id, 'API_DATASET_REMOVED', evidence=json.dumps({'ref': ref, 'origin': row['origin']}))
+            return self._api_row(row)
+
+    @contextmanager
+    def api_dataset_lock(self, account_id, ref):
+        """Single-flight add/check/remove per account and dataset reference across processes."""
+        if not isinstance(ref, str) or not re.fullmatch(r'[a-z0-9_-]+/[a-z0-9_-]+', ref.lower()):
+            raise RunnerError('INVALID_INPUT', 'Invalid API dataset reference.', 2)
+        key = hashlib.sha256(ref.lower().encode('ascii')).hexdigest()[:16]
+        path = self.root / 'locks' / ('api-' + uuid_text(account_id) + '-' + key + '.lock')
+        with _storage_io():
+            _no_links(path)
+        with filelock(path):
+            yield
 
     def fleet_slots(self, account_ids=None, *, tag=None):
         with self._tx() as db:

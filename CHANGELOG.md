@@ -2,6 +2,31 @@
 
 All notable changes to KaggleCLI-Runner are recorded in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Private runs (`kgr submit --api <key-files|dataset-url>`):** the only path to `is_private = true`.
+  - Requires `--key` and `--timeout-seconds`, refuses `--tag`; creates/reuses (files) or verifies (URL) the private key dataset, attaches it, and pins the run to that dataset's account without failover.
+  - After acceptance `GetKernel` confirms the kernel is private (`run.visibility_verified`); a public kernel is deleted and cancelled with `VISIBILITY_MISMATCH` (exit `9`).
+  - Registered key datasets cannot be attached to public runs (`SECRET_DATASET_REQUIRES_API`); resubmits re-verify the dataset; `kgr api remove` refuses datasets in use (`API_DATASET_IN_USE`).
+  - `validate --api` runs the key-file checks offline; run views gain `visibility` and `api_dataset`. Agent contracts replace `public_only` with `default_visibility` / `private_only_via`.
+- **Private API-key datasets (`kgr api`, `src/kaggle_runner/apidata.py`):**
+  - `kgr api add PATH --compute cpu|gpu` strictly validates key files offline (no links/subfolders/hidden files, 1–20 files ≤ 1 MiB, never Kaggle credentials), picks an enabled account with a free notebook slot (preferring one that already holds the same files), and creates a private `kgr-api-<fingerprint16>` dataset through the official blob upload + `CreateDataset(isPrivate=true)` flow, then waits until ready and re-verifies `isPrivate`.
+  - `kgr api add https://www.kaggle.com/datasets/OWNER/SLUG` registers an existing dataset without creating anything; the account defaults to the URL owner, and the dataset must be readable, explicitly private, and ready.
+  - `kgr api list | check | remove`. A dataset found public returns `SECRET_DATASET_NOT_PRIVATE` (exit `9`, `next_action: rotate_keys`); kgr-created public datasets are deleted immediately. External datasets are never deleted.
+- Hardening from an adversarial stress pass (wire, file-validation, and lifecycle suites):
+  - Upload URLs are validated by both the stdlib and urllib3 parsers (backslash host confusion such as `https://evil.com\.storage.googleapis.com` is refused); the same check now guards artifact download URLs (pre-existing).
+  - A public dataset always yields exit `9` even when its deletion fails; it is kept as `EXPOSED` and its files are never re-uploaded until `kgr api remove`.
+  - Per-dataset locks for `add`/`check`/`remove`; update-only ledger transitions; retries resume an unfinished creation instead of uploading a second copy.
+  - Credential scanning covers `file:`/`keyring:` tokens, `~/.kaggle`, `KGAT_` tokens, UTF-16/32 content, nested or text `{username,key}` pairs, and file names; size is checked before reading.
+  - Exact dataset status names; fingerprints are HMAC-keyed per installation.
+- Ledger schema v3 (`api_datasets` table; references and fingerprints only). v1/v2 ledgers migrate automatically on first use. **Older kgr versions cannot open a v3 ledger.**
+
+### Changed
+
+- Routing ranking extracted into a shared read-only helper (`Store.rank_accounts`); `submit` routing behavior is unchanged.
+
 ## [2.2.0] - 2026-12-11
 
 ### Added

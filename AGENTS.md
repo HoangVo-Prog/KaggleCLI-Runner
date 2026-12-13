@@ -14,7 +14,7 @@ Run `kgr info --json` (or `kgr [--env-file .env] info --json`) first for live ma
 
 1. **Always pass `--json`:** Parse structured JSON envelopes and follow `next_action` hints when present.
 2. **Always pass `--key <unique-id>` and `--timeout-seconds <N>` on `submit`:** Guarantees idempotent replay across restarts and prevents runaway remote kernels.
-3. **Public + internet-enabled only:** Every `kgr submit` forces `is_private = false` and `enable_internet = true`. Inspect files before validating/submitting; never submit secrets, `.env` files, or private data.
+3. **Public + internet-enabled by default:** Every `kgr submit` forces `is_private = false` and `enable_internet = true`. The **only** exception is `kgr submit --api <key-files|dataset-url>`, which runs a private kernel with keys read from a private dataset. Inspect files before validating/submitting; never put secrets, `.env` files, or private data in submitted source.
 4. **Zero secret exposure:** Use opt-in `--env-file .env` or `env:VAR` / `file:ABS_PATH` / `keyring:`. Never read, print, log, or echo any `KAGGLE_API_TOKEN*` value.
 5. **Never edit ledger files directly:** Never touch `ledger.sqlite3`, `locks/`, or `runs/` by hand.
 
@@ -58,6 +58,15 @@ kgr --env-file .env download --key sweep-01 --layout by-account --manifest --out
 ```bash
 kgr --env-file .env cancel --key exp-01 --resubmit --reason "stuck in queue" --json
 ```
+
+**E. Keep API keys in a private dataset (never in submitted source):**
+```bash
+kgr --env-file .env api add ./api-keys --compute cpu --json                       # create/reuse on an account with a free slot
+kgr --env-file .env api add https://www.kaggle.com/datasets/<owner>/<slug> --json  # register an existing private dataset
+kgr --env-file .env api check --json
+kgr --env-file .env submit job.py --compute cpu --api ./api-keys --key <unique-key> --timeout-seconds 3600 --json  # private run, keys at /kaggle/input/<slug>/
+```
+*(Exit `9` `SECRET_DATASET_NOT_PRIVATE` / `API_DATASET_EXPOSED` / `VISIBILITY_MISMATCH`: STOP, tell the user to revoke and rotate those keys. Never put Kaggle tokens or the `.env` in API files. A registered key dataset can only be attached via `--api`, never `--dataset`.)*
 
 ## 5. Development & Verification
 

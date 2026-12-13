@@ -48,9 +48,10 @@ Reconciling inspection commands (`slots`, `report`, `list`, `status`, `refresh`)
 | `configure` | no | no | yes (primary account, limits) | no |
 | `account` | `add`/`check`/`rotate` | `add`/`check`/`rotate` | yes (registry, policies) | no |
 | `quota` | no | no | yes (member fair-share caps) | no |
+| `api` | `add`/`check`/`remove` | `add`/`check`/`remove` (dataset RPCs only) | yes (API dataset registry) | no (creates/deletes **private datasets** only) |
 | `auth check` | yes | yes (`IntrospectToken`) | no | no |
 | `validate` | no | no | no | no |
-| `submit` | yes | yes (`SaveKernel`) | yes (auto-routed hold) | **yes** (public, internet) |
+| `submit` | yes | yes (`SaveKernel`; with `--api` also dataset RPCs and `GetKernel`) | yes (auto-routed hold) | **yes** (public, internet; private only with `--api`) |
 | `slots` | if active runs / `--quota` | unless `--cached` | yes (observations, quota) | no |
 | `list` | no | no (always cached) | no | no |
 | `report` | if active runs | unless `--cached` | yes (observations) | no |
@@ -107,6 +108,24 @@ kgr quota remove --member USER [--json]
 
 Configures per-member fair-share concurrency and 7-day GPU budget caps checked before `submit` admission (`MEMBER_QUOTA_EXCEEDED` / `MEMBER_QUOTA_EXHAUSTED`, exit `4`).
 
+### `api`
+
+```text
+kgr api add PATH|https://www.kaggle.com/datasets/OWNER/SLUG [--compute cpu|gpu] [--account ALIAS] [--wait-seconds N] [--json]
+kgr api list [--account ALIAS] [--json]
+kgr api check [REF] [--account ALIAS] [--json]
+kgr api remove REF [--account ALIAS] [--json]
+```
+
+Manages **private** Kaggle datasets that hold API keys for private runs. `kgr` only stores dataset references and a content fingerprint; file contents are never logged, echoed, or written to the ledger.
+
+- **Files mode** (`PATH` is a file or a flat folder): strict offline checks first — regular files only, no links or subfolders, 1–20 files of 1 byte–1 MiB (size checked before reading), names that start and end with a letter or digit using only `[A-Za-z0-9._-]` (no hidden files such as `.env`), and **no Kaggle credentials** in names or contents: `kaggle.json*`/`access_token` files, `KAGGLE_*` names, `KGAT_` tokens, `{username,key}` pairs (nested JSON or text), the `--env-file` or any `file:` credential file, and every registered account token (`env:`, `file:`, `keyring:`), `KAGGLE*` environment value, and `~/.kaggle` credential. Contents are also scanned after UTF-16/32 decoding. The account is chosen by slot condition: `--compute` ranks enabled accounts with a free notebook slot in that pool (same ranking as `submit`), preferring one that already holds the same files; `--account` pins one. The dataset is named `kgr-api-<fingerprint16>` (HMAC fingerprint keyed per installation, so the name cannot be used to guess short secrets), created with `isPrivate=true` through the official upload flow (`StartBlobUpload` → signed-URL `PUT` without the Kaggle bearer → `CreateDataset`), polled until ready, and re-read to confirm `isPrivate` is explicitly `true`. Same files on the same account are reused, never re-uploaded.
+- **URL mode**: nothing is created. The account defaults to the URL owner when that owner is registered; otherwise `--account` must name an account that can read it. The dataset must be readable, explicitly private, and ready.
+- Upload URLs must be https on an allowlisted host, with no backslashes, whitespace, control or non-ASCII characters, and the stdlib and urllib3 parsers must agree on scheme, host, and port. The upload never carries the Kaggle bearer. A provider reply without a matching dataset `ref` is `MALFORMED_DATASET`, never treated as private or public.
+- Ledger states: `CREATING` (intent recorded before any remote write; a retry resumes on that account), `READY`, and `EXPOSED`.
+- A dataset found public (by `add` or `check`) returns `SECRET_DATASET_NOT_PRIVATE` (exit `9`, `next_action: rotate_keys`) even if deleting it fails. kgr-created datasets are deleted immediately; external ones are never deleted. The record stays `EXPOSED` and the same files are refused (`API_DATASET_EXPOSED`, exit `9`) on every account until you rotate the keys or run `kgr api remove`.
+- `check` re-verifies access, privacy, and readiness; `remove` deletes kgr-created datasets remotely and only unregisters external ones. `add`, `check`, and `remove` serialize per dataset (`BUSY`, exit `5`, while another holds it). Old datasets are kept until removed. URL mode requires an enabled, non-draining account.
+
 ### `auth`
 
 ```text
@@ -118,7 +137,7 @@ Introspects `KAGGLE_API_TOKEN` against Kaggle and verifies it is active and belo
 ### `validate`
 
 ```text
-kgr validate PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--json]
+kgr validate PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--api FILES_OR_DATASET_URL] [--json]
 ```
 
 Offline validation of `.py` (UTF-8, valid Python syntax via `compile`) or `.ipynb` (nbformat 4, Python language metadata, valid cells), without executing code or creating a ledger.
@@ -126,15 +145,25 @@ Offline validation of `.py` (UTF-8, valid Python syntax via `compile`) or `.ipyn
 - `--dataset REF`: `OWNER/DATASET` (repeatable, case-insensitive deduplication).
 - `--model REF`: `OWNER/MODEL/FRAMEWORK/VARIATION/VERSION` (`VERSION` is positive integer, repeatable).
 - `--timeout-seconds N`: positive integer.
-- Output `input`: `{source_name, kind, compute, datasets, models, timeout_seconds, sha256, fingerprint}`.
+- `--api SOURCE`: runs the same offline key-file checks as `kgr api add` (or parses the dataset URL) without contacting Kaggle.
+- Output `input`: `{source_name, kind, compute, datasets, models, timeout_seconds, sha256, fingerprint, visibility}`, plus `private: true` and `api: {mode, files|ref}` with `--api`.
 
 ### `submit`
 
 ```text
-kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--watch] [--queue-timeout S] [--max-queue-retries N] [--poll-interval S] [--no-resubmit] [--download-out DIR] [--download-type {all,logs,files}] [--layout {flat,by-account}] [--manifest] [--tail-log N] [--json]
+kgr submit PATH --compute {cpu,gpu} [--dataset REF]... [--model REF]... [--timeout-seconds N] [--key KEY] [--account ALIAS] [--tag TAG] [--strategy {balanced,pack,least-used}] [--no-failover] [--submitted-by USER] [--api FILES_OR_DATASET_URL] [--watch] [--queue-timeout S] [--max-queue-retries N] [--poll-interval S] [--no-resubmit] [--download-out DIR] [--download-type {all,logs,files}] [--layout {flat,by-account}] [--manifest] [--tail-log N] [--json]
 ```
 
 Validates input, checks global `--key` replay (`by_key_any`), and atomically selects an eligible account with free slots (unless `--account` is pinned). Dispatches **one** public, internet-enabled workload (`--timeout-seconds` optional). Safely fails over to another eligible account on pre-dispatch auth/throttle errors or definite `REJECTED` codes (`CAPACITY_*`, `GPU_QUOTA`, `RATE_LIMIT`) unless `--no-failover` or `--account` is set. Never fails over on `UNCERTAIN` (exit `6`).
+
+**Private runs (`--api`)** — the only way `kgr` sets `is_private = true`:
+
+- Requires `--key` and `--timeout-seconds`; `--tag` is refused (tags are not private). Arguments are checked before any remote call.
+- Files mode runs `kgr api add` (create or reuse a private dataset on an account with a free slot in `--compute`); URL mode registers/verifies the existing dataset on its owner. The run is then **pinned** to that dataset's account with no failover.
+- The dataset is attached automatically (do not also pass it via `--dataset`; keys are at `/kaggle/input/<slug>/`). A registered key dataset attached to any public run is refused (`SECRET_DATASET_REQUIRES_API`, exit `2`).
+- After acceptance, `GetKernel` re-reads the kernel: `run.visibility_verified: true` when it is private. If Kaggle reports it public, the kernel is deleted, the run is cancelled, and the command fails with `VISIBILITY_MISMATCH` (exit `9`, `next_action: rotate_keys`). If the read fails, the run stays tracked with `visibility_verified: false` and a `VISIBILITY_UNVERIFIED` event.
+- `cancel --resubmit` / queue-timeout resubmits re-verify that the dataset is still registered, private, and ready before sending again.
+- Run views include `visibility` and `api_dataset`; the envelope includes `api_dataset`. `kgr api remove` refuses a dataset still used by an active run (`API_DATASET_IN_USE`, exit `5`).
 
 ### `slots`
 
@@ -269,7 +298,7 @@ kgr ledger gc [--dry-run] [--json]
 | `5` | Busy, conflict, fenced pool, `NOT_SENT`, or in-progress conflict |
 | `6` | Uncertain or unattributed remote outcome (`DO NOT RESUBMIT`) |
 | `7` | Provider error, read failure, `RATE_LIMIT`, or artifact retrieval failure |
-| `9` | Accepted with a provider-reported `CONTRACT_MISMATCH` |
+| `9` | Accepted with a provider-reported `CONTRACT_MISMATCH`, an API-key dataset that is not private, or a private run Kaggle reports as public |
 | `10` | Local storage root, lock, snapshot, or ledger integrity failure |
 
 ## Reason codes
@@ -277,13 +306,13 @@ kgr ledger gc [--dry-run] [--json]
 | Exit | Reason codes |
 |---|---|
 | `1` | `INTERNAL_ERROR` |
-| `2` | `INVALID_INPUT`, `INVALID_KEY`, `INVALID_OWNER`, `INVALID_LIMIT`, `INVALID_FILTER`, `INVALID_ID`, `INVALID_TIME`, `INVALID_SOURCE`, `INVALID_ARTIFACT`, `INVALID_OPERATION`, `INVALID_REQUEST`, `NOT_CONFIGURED`, `RUN_NOT_FOUND`, `UNKNOWN_POOL`, `EVIDENCE_REQUIRED`, `OPERATOR_UNKNOWN` |
-| `3` | `TOKEN_REQUIRED`, `AUTH_FAILED`, `PERMISSION_DENIED`, `PRINCIPAL_MISMATCH`, `RUN_IDENTITY_MISMATCH`, `OWNER_MISMATCH` |
+| `2` | `INVALID_INPUT`, `INVALID_KEY`, `INVALID_OWNER`, `INVALID_LIMIT`, `INVALID_FILTER`, `INVALID_ID`, `INVALID_TIME`, `INVALID_SOURCE`, `INVALID_ARTIFACT`, `INVALID_OPERATION`, `INVALID_REQUEST`, `NOT_CONFIGURED`, `RUN_NOT_FOUND`, `UNKNOWN_POOL`, `EVIDENCE_REQUIRED`, `OPERATOR_UNKNOWN`, `API_SOURCE_INVALID`, `API_SOURCE_AMBIGUOUS`, `API_FILES_INVALID`, `KAGGLE_CREDENTIAL_IN_API_FILES`, `API_ACCOUNT_REQUIRED`, `API_DATASET_NOT_FOUND`, `API_DATASET_AMBIGUOUS`, `INVALID_DATASET_REF`, `SECRET_DATASET_REQUIRES_API`, `SECRET_DATASET_CONFLICT` |
+| `3` | `TOKEN_REQUIRED`, `AUTH_FAILED`, `PERMISSION_DENIED`, `PRINCIPAL_MISMATCH`, `RUN_IDENTITY_MISMATCH`, `OWNER_MISMATCH`, `SECRET_DATASET_UNAVAILABLE` |
 | `4` | `LOCAL_CAPACITY`, `CAPACITY_GATE`, `CAPACITY_CPU`, `CAPACITY_GPU`, `GPU_QUOTA`, `GPU_QUOTA_EXHAUSTED` |
-| `5` | `BUSY`, `ACCOUNT_CONFLICT`, `KEY_CONFLICT`, `UNRESOLVED_INTENT`, `DISPATCH_IN_PROGRESS`, `POOL_PAUSED`, `POOL_BLOCKED`, `CLAIM_CONFLICT`, `STALE_REVISION`, `RECOVERY_CONFLICT`, `FENCE_REQUIRED`, `POOL_NOT_DRAINED`, `ARTIFACT_IDENTITY_MISMATCH`, `NOT_SENT`, `RESERVED`, `DISPATCHING` |
+| `5` | `BUSY`, `ACCOUNT_CONFLICT`, `KEY_CONFLICT`, `UNRESOLVED_INTENT`, `DISPATCH_IN_PROGRESS`, `POOL_PAUSED`, `POOL_BLOCKED`, `CLAIM_CONFLICT`, `STALE_REVISION`, `RECOVERY_CONFLICT`, `FENCE_REQUIRED`, `POOL_NOT_DRAINED`, `ARTIFACT_IDENTITY_MISMATCH`, `NOT_SENT`, `RESERVED`, `DISPATCHING`, `ACCOUNT_IN_USE`, `ACCOUNT_UNAVAILABLE`, `API_DATASET_CONFLICT`, `DATASET_NOT_READY`, `DATASET_NOT_CREATED`, `DATASET_SLUG_IN_USE`, `API_DATASET_IN_USE` |
 | `6` | `UNCERTAIN_RECEIPT`, `LOST_RECEIPT`, `UNATTRIBUTED_RECEIPT`, `INVALID_RECEIPT`, `EXACT_VERSION_UNRESOLVED`, `NO_VERSION`, and `REMOTE_SERVICE` on send |
-| `7` | `RATE_LIMIT`, `REMOTE_SERVICE`, `REMOTE_REJECTED`, `NOT_FOUND`, `REFRESH_DEADLINE`, `INVALID_REMOTE_RESPONSE`, `MALFORMED_STATUS`, `MALFORMED_QUOTA`, `OUTDATED_QUOTA`, `EXACT_VERSION_REQUIRED`, `LOG_ABSENT`, `MALFORMED_LOG`, `LOG_WRITE_FAILED`, `OUTPUT_LIST_ABSENT`, `MALFORMED_OUTPUT`, `MALFORMED_PAGINATION`, `OUTPUT_COLLISION`, `UNSAFE_PATH`, `UNSAFE_DOWNLOAD_URL`, `FRESH_DESTINATION_REQUIRED`, `DOWNLOAD_FAILED`, `PARTIAL_DOWNLOAD`, `READ_FAILED`, `INVALID_READ_OPERATION` |
-| `9` | `CONTRACT_MISMATCH` |
+| `7` | `RATE_LIMIT`, `REMOTE_SERVICE`, `REMOTE_REJECTED`, `NOT_FOUND`, `REFRESH_DEADLINE`, `INVALID_REMOTE_RESPONSE`, `MALFORMED_STATUS`, `MALFORMED_QUOTA`, `OUTDATED_QUOTA`, `EXACT_VERSION_REQUIRED`, `LOG_ABSENT`, `MALFORMED_LOG`, `LOG_WRITE_FAILED`, `OUTPUT_LIST_ABSENT`, `MALFORMED_OUTPUT`, `MALFORMED_PAGINATION`, `OUTPUT_COLLISION`, `UNSAFE_PATH`, `UNSAFE_DOWNLOAD_URL`, `FRESH_DESTINATION_REQUIRED`, `DOWNLOAD_FAILED`, `PARTIAL_DOWNLOAD`, `READ_FAILED`, `INVALID_READ_OPERATION`, `UNSAFE_UPLOAD_URL`, `UPLOAD_FAILED`, `MALFORMED_UPLOAD`, `MALFORMED_DATASET`, `MALFORMED_DATASET_STATUS`, `DATASET_CREATE_REJECTED`, `DATASET_DELETE_FAILED`, `DATASET_FAILED`, `MALFORMED_KERNEL` |
+| `9` | `CONTRACT_MISMATCH`, `SECRET_DATASET_NOT_PRIVATE`, `API_DATASET_EXPOSED`, `DATASET_IDENTITY_MISMATCH`, `VISIBILITY_MISMATCH` |
 | `10` | `STORAGE_ROOT`, `STORAGE_INTEGRITY`, `SNAPSHOT_CHANGED`, `INVALID_SNAPSHOT`, `INVALID_MANIFEST` |
 
 Run-recorded codes not returned as top-level command failures: `ACCEPTED`, `INTERRUPTED_BEFORE_DISPATCH` (`NOT_SENT`), and `INTERRUPTED_DISPATCH` (`UNCERTAIN`).

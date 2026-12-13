@@ -13,4 +13,5 @@ Always parse JSON envelopes cleanly and obey `next_action` when present.
 | `6` | `UNCERTAIN_RECEIPT`, `LOST_RECEIPT`, `UNATTRIBUTED_RECEIPT`, `UNRESOLVED_INTENT`, `NO_VERSION` | **NEVER** | **NEVER resubmit or fail over.** Run `kgr recover <run_id> --json`. If `GetKernel` fails permanently, ask operator for `recover --disposition`. |
 | `7` | `RATE_LIMIT`, `READ_FAILED`, `CANCEL_FAILED`, `DOWNLOAD_FAILED` | After delay | Check `provider_throttle.not_before` in `kgr slots --cached --json`; wait until past `not_before` before retrying reads/downloads. |
 | `9` | `CONTRACT_MISMATCH` | **NEVER** | Provider metadata did not match requested settings. Inspect remote URL/metadata and notify user. |
+| `9` | `SECRET_DATASET_NOT_PRIVATE`, `API_DATASET_EXPOSED`, `VISIBILITY_MISMATCH` | **NEVER** | API keys may be public. STOP and tell the user to revoke and rotate those keys, then `kgr api remove <ref> --json`. |
 | `10` | `STORAGE_ROOT`, `STORAGE_INTEGRITY`, `SNAPSHOT_CHANGED` | **No** | Run `kgr doctor --json`. Stop immediately and alert user to filesystem/SQLite condition. |

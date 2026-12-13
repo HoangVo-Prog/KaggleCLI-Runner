@@ -26,7 +26,7 @@ Use this skill whenever the user wants to execute Python code or notebooks on Ka
 
 ## Core Workflow (Run -> Protect Queue -> Download -> Report)
 
-1. **Check privacy safety:** Every `kgr submit` forces `is_private = false` and `enable_internet = true`. Confirm the script/notebook and attachments contain zero secrets or private data.
+1. **Check privacy safety:** Every `kgr submit` forces `is_private = false` and `enable_internet = true`. Confirm the script/notebook and attachments contain zero secrets or private data. If the job needs API keys, use `kgr submit <path> --api <key-files|dataset-url> --key K --timeout-seconds N --json` (private kernel; keys read from a private dataset under `/kaggle/input/`); never paste keys into source.
 2. **Validate offline:**
    ```bash
    kgr validate <path> --compute <cpu|gpu> --timeout-seconds <seconds> --json

@@ -12,7 +12,7 @@ import sys
 
 from .credentials import discover_env_accounts, load_env_file, resolve_credential
 from .errors import RunnerError
-from .store import Store, _no_links
+from .store import SCHEMA_VERSION, Store, _no_links
 
 
 EXIT_CODES = {
@@ -24,12 +24,13 @@ EXIT_CODES = {
     '5': 'Lock busy, key conflict, paused pool, un-cancellable state, or watch timeout',
     '6': 'UNCERTAIN or unattributed remote outcome (STOP and run kgr recover)',
     '7': 'Rate limit, remote read/delete failure, or download failure',
-    '9': 'Accepted with provider-reported CONTRACT_MISMATCH',
+    '9': 'Accepted with provider-reported CONTRACT_MISMATCH, or an API-key dataset that is not private (rotate keys)',
     '10': 'Local storage root, lock, snapshot, or SQLite ledger integrity failure',
 }
 
 CONTRACTS = {
-    'public_only': True,
+    'default_visibility': 'public',
+    'private_only_via': 'kgr submit --api <files|dataset-url> --key K --timeout-seconds N',
     'internet_enabled': True,
     'default_queue_timeout_seconds': 300,
     'cancel_method': 'delete_kernel',
@@ -37,6 +38,8 @@ CONTRACTS = {
     'env_file_flag': '--env-file',
     'safe_retry_exits': [4, 5, 7],
     'never_retry_exits': [3, 6, 9, 10],
+    'api_datasets_private_only': True,
+    'api_dataset_command': 'kgr api add <files|dataset-url>',
 }
 
 
@@ -103,6 +106,7 @@ def build_info(root: Path, *, env_file: Path | None = None, env_map: dict[str, s
         'fleet_gpu': None,
         'total_gpu_remaining_seconds': None,
         'earliest_gpu_refresh_at': None,
+        'api_datasets': 0,
     }
     if initialized:
         store = Store(root)
@@ -115,6 +119,7 @@ def build_info(root: Path, *, env_file: Path | None = None, env_map: dict[str, s
             accounts_draining=sum(1 for a in accs if a['draining']),
             aliases=[a['alias'] for a in accs],
             tags=tags,
+            api_datasets=sum(1 for d in store.api_datasets() if d['state'] == 'READY'),
         )
         if accs:
             slots = store.fleet_slots()
@@ -160,7 +165,7 @@ def build_info(root: Path, *, env_file: Path | None = None, env_map: dict[str, s
         'paths': {
             'ledger_root': str(root),
             'ledger_initialized': initialized,
-            'schema_version': 2 if initialized else None,
+            'schema_version': SCHEMA_VERSION if initialized else None,
             'db_path': str(db_path),
             'locks_dir': str(root / 'locks'),
             'runs_dir': str(root / 'runs'),
@@ -221,8 +226,8 @@ def run_doctor(root: Path, *, env_file: Path | None = None, remote: bool = False
             with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
                 qc = db.execute('PRAGMA quick_check').fetchone()[0]
                 ver = db.execute('SELECT schema_version FROM installation').fetchone()[0]
-            if qc == 'ok' and ver == 2:
-                add('storage.sqlite', 'pass', 'SQLite quick_check ok (schema_version=2)')
+            if qc == 'ok' and ver == SCHEMA_VERSION:
+                add('storage.sqlite', 'pass', f'SQLite quick_check ok (schema_version={SCHEMA_VERSION})')
             else:
                 storage_fail = True
                 add('storage.sqlite', 'fail', f'Unexpected ledger state (quick_check={qc}, schema={ver})')
@@ -387,6 +392,31 @@ def suggest_next_action(result: dict, exit_code: int) -> dict | None:
             'command': f'kgr recover {rid} --json' if rid else 'kgr refresh --json',
             'reason': 'Remote outcome is uncertain; reconcile before submitting again.',
         }
+    if code in ('SECRET_DATASET_NOT_PRIVATE', 'API_DATASET_EXPOSED', 'VISIBILITY_MISMATCH'):
+        return {
+            'action': 'rotate_keys',
+            'retry_allowed': False,
+            'command': 'kgr api list --json',
+            'reason': 'A dataset meant to hold API keys was public. Revoke and rotate every key it contained.',
+        }
+    if code == 'SECRET_DATASET_REQUIRES_API':
+        return {'action': 'use_submit_api', 'retry_allowed': True,
+                'command': 'kgr submit PATH --api <files|dataset-url> --key K --timeout-seconds N --json',
+                'reason': 'API-key datasets may only be attached to private runs.'}
+    if code == 'DATASET_NOT_READY':
+        return {'action': 'wait_then_check', 'retry_allowed': True, 'command': 'kgr api check --json'}
+    if code == 'DATASET_NOT_CREATED':
+        return {'action': 'resume_or_remove', 'retry_allowed': False, 'command': 'kgr api list --json',
+                'reason': 'Run kgr api add with the same files and --account <alias> to resume, or kgr api remove <ref>.'}
+    if code == 'DATASET_FAILED':
+        return {'action': 'remove_and_re_add', 'retry_allowed': False, 'command': 'kgr api list --json',
+                'reason': 'Kaggle failed to process the dataset; kgr api remove <ref>, then kgr api add again.'}
+    if code == 'DATASET_IDENTITY_MISMATCH':
+        return {'action': 'stop_and_report', 'retry_allowed': False, 'command': 'kgr api list --json',
+                'reason': 'Kaggle returned a different dataset than requested; do not retry, report it.'}
+    if code == 'SECRET_DATASET_UNAVAILABLE':
+        return {'action': 'check_dataset_access', 'retry_allowed': False, 'command': 'kgr api list --json',
+                'reason': 'Use the dataset URL with --account for an account that can read it.'}
     if code in ('LOCAL_CAPACITY', 'CAPACITY_CPU', 'CAPACITY_GPU', 'CAPACITY_GATE'):
         return {'action': 'wait_or_inspect_slots', 'retry_allowed': False, 'command': 'kgr slots --json'}
     if code in ('GPU_QUOTA', 'GPU_QUOTA_EXHAUSTED'):

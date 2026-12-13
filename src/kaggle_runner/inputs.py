@@ -64,19 +64,32 @@ def _python_notebook(text):
             _invalid('Invalid notebook code cell.')
 
 
-def _settings(kind, compute, datasets, models):
+def _settings(kind, compute, datasets, models, private=False):
+    # is_private is True only for `submit --api` runs (see prepare); every other run is public.
     gpu = compute == 'gpu'
     return {'code_file': 'work.py' if kind == 'script' else 'work.ipynb', 'language': 'python',
-            'kernel_type': kind, 'enable_gpu': gpu, 'enable_tpu': False, 'is_private': False,
+            'kernel_type': kind, 'enable_gpu': gpu, 'enable_tpu': False, 'is_private': private is True,
             'enable_internet': True, 'dataset_sources': list(datasets), 'model_sources': list(models),
             **({'machine_shape': 'NvidiaTeslaT4'} if gpu else {})}
 
 
-def prepare(path, compute, datasets, models, timeout_seconds=None):
+def prepare(path, compute, datasets, models, timeout_seconds=None, *, private=False, api_dataset=None):
+    """Validate a workload. A private run must carry exactly one verified API dataset reference."""
     if compute not in ('cpu', 'gpu'):
         _invalid('Compute must be cpu or gpu.')
     if timeout_seconds is not None and (type(timeout_seconds) is not int or timeout_seconds <= 0):
         _invalid('Timeout must be a positive integer.')
+    if private is not (api_dataset is not None):
+        _invalid('Private runs require an API dataset (kgr submit --api), and only private runs may have one.')
+    if api_dataset is not None:
+        if not isinstance(api_dataset, str) or not _DATASET.fullmatch(api_dataset):
+            _invalid('Invalid API dataset reference.')
+        if isinstance(datasets, str):
+            _invalid('dataset sources must be a collection of references.')
+        datasets = list(datasets or ())
+        if any(isinstance(d, str) and d.casefold() == api_dataset.casefold() for d in datasets):
+            _invalid('The API dataset is attached automatically; do not also pass it with --dataset.')
+        datasets.append(api_dataset.lower())
     datasets = _refs(datasets, _DATASET, 'dataset')
     models = _refs(models, _MODEL, 'model')
     try:
@@ -98,14 +111,16 @@ def prepare(path, compute, datasets, models, timeout_seconds=None):
     else:
         _python_notebook(text)
     sha256 = hashlib.sha256(body).hexdigest()
-    settings = _settings(kind, compute, datasets, models)
+    settings = _settings(kind, compute, datasets, models, private)
     identity = json.dumps({'sha256': sha256, 'settings': settings, 'timeout_seconds': timeout_seconds},
                           sort_keys=True, separators=(',', ':')).encode('utf-8')
     return dict(body=body, source_name=path.name, kind=kind, compute=compute, datasets=datasets,
                 models=models, timeout_seconds=timeout_seconds, sha256=sha256,
-                fingerprint=hashlib.sha256(identity).hexdigest())
+                fingerprint=hashlib.sha256(identity).hexdigest(), private=private is True,
+                api_dataset=api_dataset.lower() if api_dataset else None)
 
 
 def manifest(prepared, username, slug):
     return {'id': f'{username}/{slug}', 'title': slug,
-            **_settings(prepared['kind'], prepared['compute'], prepared['datasets'], prepared['models'])}
+            **_settings(prepared['kind'], prepared['compute'], prepared['datasets'], prepared['models'],
+                        prepared.get('private') is True)}

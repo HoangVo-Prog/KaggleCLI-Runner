@@ -107,6 +107,8 @@ def _retry_seconds(headers):
 
 
 _read_deadline = ContextVar('refresh_deadline', default=None)
+_SLOW_RPCS = frozenset({'StartBlobUpload', 'CreateDataset', 'DeleteDataset'})
+_UPLOAD_HOSTS = ('storage.googleapis.com', 'www.kaggle.com', 'api.kaggle.com', 'kaggle.com')
 
 
 @contextmanager
@@ -164,8 +166,10 @@ class _Transport:
     def _call(self, service, rpc, request):
         self.before_call()
         try:
+            # Dataset creation can exceed the 5s read bound; it is never called under a refresh deadline.
+            timeout = 60 if rpc in _SLOW_RPCS and _read_deadline.get() is None else _remaining()
             with self.session.post(f'https://api.kaggle.com/v1/{service}/{rpc}', json=request.to_dict(),
-                                   allow_redirects=False, timeout=_remaining()) as response:
+                                   allow_redirects=False, timeout=timeout) as response:
                 status = response.status_code
                 try:
                     body = response.json()
@@ -300,12 +304,35 @@ def save_log(destination, text):
         raise _error('LOG_WRITE_FAILED') from None
 
 
+def _safe_url(url, exact, suffixes, code):
+    """Allowlist an https URL. The stdlib parser and urllib3 (what requests sends with) must agree.
+
+    Backslashes, whitespace, control or non-ASCII characters, and any percent-escape in the
+    authority are refused: parsers disagree on them (e.g. 'https://evil.com\\.storage.googleapis.com').
+    """
+    from urllib3.util import parse_url
+    try:
+        if (not isinstance(url, str) or not url.isascii() or re.search(r'[\\\s\x00-\x1f\x7f]', url)):
+            raise ValueError
+        p = urlsplit(url)
+        u = parse_url(url)
+        host = (p.hostname or '').lower()
+        if (p.scheme != 'https' or (u.scheme or '').lower() != 'https' or p.username is not None
+                or p.password is not None or u.auth is not None or '%' in p.netloc or '@' in p.netloc
+                or p.port not in (None, 443) or u.port not in (None, 443)
+                or (u.host or '').lower() != host or not host or host.endswith('.')):
+            raise ValueError
+        if not (host in exact or host.endswith(suffixes)):
+            raise ValueError
+    except ValueError:
+        raise _error(code) from None
+    return url
+
+
 def _download(url, path, before_call, rate_limited):
     import requests
-    p = urlsplit(url)
-    if (p.scheme != 'https' or p.username is not None or p.password is not None or p.port not in (None, 443)
-            or not (p.hostname == 'storage.googleapis.com' or (p.hostname or '').endswith(('.storage.googleapis.com', '.kaggleusercontent.com')))):
-        raise _error('UNSAFE_DOWNLOAD_URL')
+    _safe_url(url, ('storage.googleapis.com',), ('.storage.googleapis.com', '.kaggleusercontent.com'),
+              'UNSAFE_DOWNLOAD_URL')
     with requests.Session() as session:
         session.trust_env = False  # separate unauthenticated session for signed objects
         before_call()
@@ -326,6 +353,42 @@ def _download(url, path, before_call, rate_limited):
             if 'Content-Length' in r.headers and size != int(r.headers['Content-Length']):
                 raise _error('PARTIAL_DOWNLOAD')
             return {'size': size, 'sha256': sha.hexdigest()}
+
+
+def _upload(url, data, before_call):
+    """PUT one blob to the signed upload URL. Separate session: the Kaggle bearer never leaves api.kaggle.com."""
+    import requests
+    _safe_url(url, _UPLOAD_HOSTS, ('.storage.googleapis.com',), 'UNSAFE_UPLOAD_URL')
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+        before_call()
+        try:
+            with session.put(url, data=data, timeout=60, allow_redirects=False) as r:
+                if r.status_code not in (200, 201):
+                    raise _error('UPLOAD_FAILED')
+        except RunnerError:
+            raise
+        except Exception:
+            raise _error('UPLOAD_FAILED') from None
+
+
+def _dataset_status(value):
+    """Exact DatabundleVersionStatus names (optionally enum-prefixed); absent means pending (proto3 default 0)."""
+    if value is None:
+        return 'pending'
+    if not isinstance(value, str) or not re.fullmatch('[A-Za-z_]{1,80}', value):
+        raise _error('MALFORMED_DATASET_STATUS')
+    v = value.lower().removeprefix('databundle_version_status_')
+    return v if v in ('ready', 'failed', 'deleted') else 'pending'
+
+
+def _dataset_ref_matches(value, owner, slug):
+    """Provider refs: 'owner/slug', optionally with a leading '/' and/or 'datasets/' prefix."""
+    if not isinstance(value, str):
+        return False
+    v = value.lower().strip('/').removeprefix('datasets/')
+    return v == f'{owner}/{slug}'.lower()
 
 
 class Adapter:
@@ -354,6 +417,7 @@ class Adapter:
             if (reply.get('active') is not True or not isinstance(reply.get('username'), str)
                     or reply['username'].lower() != self.username.lower()):
                 raise _error('PRINCIPAL_MISMATCH', 3)
+            self._client = client
             self._api = KernelsApiClient(client)
         except BaseException:
             client.session.close()
@@ -384,8 +448,14 @@ class Adapter:
         expected = self._ref(run)
         meta = run['metadata']
         gpu = run['compute'].upper() == 'GPU'
+        # Private iff the run carries its verified API dataset, and that dataset is attached.
+        api = run.get('api_dataset')
+        private = api is not None
+        if private and (not isinstance(api, str)
+                        or api.lower() not in [d.lower() for d in meta.get('dataset_sources') or []]):
+            raise _error('INVALID_MANIFEST', 10)
         if (run['compute'].upper() not in ('CPU', 'GPU') or meta['id'].lower() != expected.lower() or meta['title'] != run['expected_slug']
-                or meta['is_private'] is not False or meta['enable_gpu'] is not gpu or meta['enable_tpu'] is not False
+                or meta['is_private'] is not private or meta['enable_gpu'] is not gpu or meta['enable_tpu'] is not False
                 or meta['enable_internet'] is not True or meta.get('machine_shape') != ('NvidiaTeslaT4' if gpu else None)
                 or meta['language'] != 'python' or meta['code_file'] != {'script': 'work.py', 'notebook': 'work.ipynb'}.get(meta['kernel_type'])):
             raise _error('INVALID_MANIFEST', 10)
@@ -474,7 +544,8 @@ class Adapter:
                 or blob.get('slug') != run['expected_slug']):
             return None
         contract = {'title': meta['title'], 'kernelType': meta['kernel_type'], 'language': meta['language'],
-                    'isPrivate': False, 'enableGpu': meta['enable_gpu'], 'enableTpu': False, 'enableInternet': True}
+                    'isPrivate': meta['is_private'] is True, 'enableGpu': meta['enable_gpu'], 'enableTpu': False,
+                    'enableInternet': True}
         if any(actual.get(k) != v or type(actual.get(k)) != type(v) for k, v in contract.items()):
             return None
         for k, v in [('datasetDataSources', meta['dataset_sources']), ('modelDataSources', meta['model_sources']),
@@ -504,6 +575,17 @@ class Adapter:
             return None
         receipt = _classify({'ref': ref, 'versionNumber': 1, 'kernelId': actual.get('id')}, ref, run['compute'])
         return receipt if receipt['phase'] == 'TRACKED' else None
+
+    def kernel_visibility(self, run):
+        """True only when GetKernel reports this exact kernel with isPrivate explicitly true."""
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+        ref = self._ref(run)
+        req = self._request(ApiGetKernelRequest, run, None)  # verifies the bearer first
+        reply = self._api.get_kernel(req)
+        meta = reply.get('metadata') if isinstance(reply, dict) else None
+        if not isinstance(meta, dict) or not isinstance(meta.get('ref'), str) or meta['ref'].lower() != ref.lower():
+            raise _error('MALFORMED_KERNEL')
+        return meta.get('isPrivate') is True
 
     def _page(self, run, token=None):
         from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
@@ -578,6 +660,107 @@ class Adapter:
         """
         self.verify()
         return parse_quota(self._api.get_accelerator_quota_statistics())
+
+    # Private API-key datasets. Raw wire bodies only: proto3 omits false, so an absent
+    # isPrivate means public and is never reported as private.
+    def _datasets(self):
+        from kagglesdk.datasets.services.dataset_api_service import DatasetApiClient
+        self.verify()
+        return DatasetApiClient(self._client)
+
+    @staticmethod
+    def _dataset_request(cls, owner, slug):
+        if not re.fullmatch('[A-Za-z0-9_-]{1,64}', owner or '') or not re.fullmatch('[A-Za-z0-9_-]{1,64}', slug or ''):
+            raise _error('INVALID_DATASET_REF', 2)
+        req = cls()
+        req.owner_slug, req.dataset_slug = owner, slug
+        return req
+
+    def get_dataset(self, owner, slug):
+        """Read-only. None when the provider reports the reference absent for this account."""
+        from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest
+        api = self._datasets()
+        try:
+            reply = api.get_dataset(self._dataset_request(ApiGetDatasetRequest, owner, slug))
+        except RunnerError as e:
+            if e.code == 'NOT_FOUND':
+                return None
+            raise
+        if not isinstance(reply, dict) or not isinstance(reply.get('ref'), str) or not reply['ref'].strip('/'):
+            raise _error('MALFORMED_DATASET')  # never treat an unidentified reply as public (no delete) or private
+        if not _dataset_ref_matches(reply['ref'], owner, slug):
+            raise _error('DATASET_IDENTITY_MISMATCH', 9)
+        return {'ref': f'{owner}/{slug}'.lower(), 'is_private': reply.get('isPrivate') is True,
+                'url': f'https://www.kaggle.com/datasets/{owner}/{slug}'.lower()}
+
+    def dataset_status(self, owner, slug):
+        from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetStatusRequest
+        reply = self._datasets().get_dataset_status(self._dataset_request(ApiGetDatasetStatusRequest, owner, slug))
+        if not isinstance(reply, dict):
+            raise _error('MALFORMED_DATASET_STATUS')
+        return _dataset_status(reply.get('status'))
+
+    def create_private_dataset(self, owner, slug, title, files):
+        """Upload blobs and create a private dataset. Contents are sent only to the signed upload URL."""
+        from kagglesdk.blobs.services.blob_api_service import BlobApiClient
+        from kagglesdk.blobs.types.blob_api_service import ApiBlobType, ApiStartBlobUploadRequest
+        from kagglesdk.datasets.types.dataset_api_service import ApiCreateDatasetRequest, ApiDatasetNewFile
+        if owner.lower() != self.username.lower():
+            raise _error('RUN_IDENTITY_MISMATCH', 3)
+        api = self._datasets()
+        blobs = BlobApiClient(self._client)
+        new_files = []
+        for item in files:
+            start = ApiStartBlobUploadRequest()
+            start.type = ApiBlobType.DATASET
+            start.name = item['name']
+            start.content_length = len(item['data'])
+            start.last_modified_epoch_seconds = int(time.time())
+            reply = blobs.start_blob_upload(start)
+            if (not isinstance(reply, dict) or not isinstance(reply.get('token'), str) or not reply['token']
+                    or not isinstance(reply.get('createUrl'), str)):
+                raise _error('MALFORMED_UPLOAD')
+            _upload(reply['createUrl'], item['data'], self._before_call)
+            entry = ApiDatasetNewFile()
+            entry.token = reply['token']
+            new_files.append(entry)
+        req = ApiCreateDatasetRequest()
+        req.owner_slug, req.slug, req.title = owner, slug, title
+        req.license_name = 'unknown'
+        req.description = 'Private API configuration managed by kgr. Never make this dataset public.'
+        req.is_private = True
+        req.files = new_files
+        if req.to_dict().get('isPrivate') is not True:
+            raise _error('INVALID_MANIFEST', 10)
+        reply = api.create_dataset(req)
+        if not isinstance(reply, dict):
+            raise _error('MALFORMED_DATASET')
+        error = reply.get('error')
+        if error:
+            if isinstance(error, str) and re.search(r'already in use', error, re.I):
+                raise _error('DATASET_SLUG_IN_USE', 5)
+            raise _error('DATASET_CREATE_REJECTED')
+        ref = reply.get('ref')
+        if ref is not None and not isinstance(ref, str):
+            raise _error('MALFORMED_DATASET')
+        if ref and not _dataset_ref_matches(ref, owner, slug):
+            raise _error('DATASET_IDENTITY_MISMATCH', 9)
+        return {'ref': f'{owner}/{slug}'.lower()}
+
+    def delete_dataset(self, owner, slug):
+        """Delete a kgr-created dataset. False when it is already absent."""
+        from kagglesdk.datasets.types.dataset_api_service import ApiDeleteDatasetRequest
+        if owner.lower() != self.username.lower():
+            raise _error('RUN_IDENTITY_MISMATCH', 3)
+        try:
+            reply = self._datasets().delete_dataset(self._dataset_request(ApiDeleteDatasetRequest, owner, slug))
+        except RunnerError as e:
+            if e.code == 'NOT_FOUND':
+                return False
+            raise
+        if isinstance(reply, dict) and reply.get('error'):
+            raise _error('DATASET_DELETE_FAILED')
+        return True
 
 
 _DURATION = re.compile(r'(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,9})?s')

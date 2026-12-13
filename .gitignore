@@ -26,3 +26,6 @@ venv/
 .ipynb_checkpoints/
 .vscode/
 .idea/
+
+# Scratch adversarial stress suites (local only)
+.stress/

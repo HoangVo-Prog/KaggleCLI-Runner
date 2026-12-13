@@ -145,7 +145,8 @@ class MultiAccountTests(unittest.TestCase):
         self.assertEqual(store.get(rid)['key'], 'old-key')
         self.assertEqual(store.fleet_report()['history_counts']['matching_count'], 1)
         with closing(sqlite3.connect(v1_root / 'ledger.sqlite3')) as db:
-            self.assertEqual(db.execute('SELECT schema_version FROM installation').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT schema_version FROM installation').fetchone()[0], 3)  # v1 -> v2 -> v3
+            self.assertEqual(db.execute('SELECT count(*) FROM api_datasets').fetchone()[0], 0)
 
     def test_credential_resolver_env_file_and_validation(self):
         for bad in ('', 'raw-token-no-scheme', 'env:123bad', 'file:relative.txt', 'keyring:missing_slash', 'http:foo'):

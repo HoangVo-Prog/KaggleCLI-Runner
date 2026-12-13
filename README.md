@@ -2,10 +2,11 @@
 
 **KaggleCLI-Runner** is a standalone, cross-platform (**Windows & Linux**) CLI for submitting Python scripts (`.py`) and Jupyter notebooks (`.ipynb`) to Kaggle and tracking each run to its exact remote kernel version.
 
-Built directly on `kagglesdk==0.1.38` with a durable local SQLite ledger (`v2`), it supports multi-account pooling, dynamic free-slot routing with safe failover, CPU/GPU admission pools, GPU quota checks, rate-limit backoff, conservative recovery, and separated exact-version log/output downloads.
+Built directly on `kagglesdk==0.1.38` with a durable local SQLite ledger (`v3`), it supports multi-account pooling, dynamic free-slot routing with safe failover, CPU/GPU admission pools, GPU quota checks, rate-limit backoff, conservative recovery, and separated exact-version log/output downloads.
 
 > [!WARNING]
 > **Every submission is public and internet-enabled.** `kgr` always requests `is_private = false` and `enable_internet = true`. Never submit secrets, private data, or code you cannot publish.
+> The single exception is `kgr submit --api <key-files|dataset-url>`: the kernel is private and reads API keys from a private Kaggle dataset that `kgr` creates or verifies (see `kgr api` in [docs/cli-reference.md](docs/cli-reference.md)).
 
 ## Quick start (4 steps)
 

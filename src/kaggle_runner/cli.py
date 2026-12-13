@@ -22,7 +22,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser():
-    p = Parser(prog='kgr', description='Manage public, internet-enabled Kaggle workloads across accounts.')
+    p = Parser(prog='kgr', description='Manage internet-enabled Kaggle workloads across accounts '
+                                       '(public; private only with submit --api).')
     p.add_argument('--env-file', type=Path, help='load KEY=VALUE entries into this invocation only')
     subs = p.add_subparsers(dest='op', required=True)
     def cmd(name, help):
@@ -103,13 +104,37 @@ def build_parser():
     qsub('list', 'list configured member quotas')
     qsub('remove', 'remove member quota limits').add_argument('--member', required=True)
 
+    api = cmd('api', 'manage private datasets that hold API keys for private runs')
+    api_subs = api.add_subparsers(dest='api_op', required=True)
+    def apicmd(name, help):
+        sub = api_subs.add_parser(name, help=help)
+        sub.add_argument('--json', action='store_true', help='emit a JSON envelope')
+        sub.add_argument('--env-file', type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+        return sub
+    api_add = apicmd('add', 'create a private dataset from API key files, or verify an existing dataset URL')
+    api_add.add_argument('source', help='API key file/folder, or https://www.kaggle.com/datasets/<owner>/<slug>')
+    api_add.add_argument('--account', help='pin the account (URL mode: defaults to the URL owner)')
+    api_add.add_argument('--compute', choices=['cpu', 'gpu'],
+                         help='files mode: create on the account with a free slot in this pool')
+    api_add.add_argument('--wait-seconds', type=int, default=180, help='wait for Kaggle to finish processing')
+    api_list = apicmd('list', 'list registered API datasets (local ledger only)')
+    api_list.add_argument('--account')
+    api_chk = apicmd('check', 'verify registered API datasets are readable, private, and ready')
+    api_chk.add_argument('ref', nargs='?', help='<owner>/<slug> or dataset URL; default all')
+    api_chk.add_argument('--account')
+    api_rm = apicmd('remove', 'delete a kgr-created API dataset, or unregister an external one')
+    api_rm.add_argument('ref', help='<owner>/<slug> or dataset URL')
+    api_rm.add_argument('--account')
+
     auth = cmd('auth', 'verify configured account credentials')
     auth.add_argument('action', choices=['check'])
     auth.add_argument('--account')
 
     for name in ('validate', 'submit'):
-        s = cmd(name, f'{name} a public, internet-enabled workload')
+        s = cmd(name, f'{name} an internet-enabled workload (public unless --api)')
         s.add_argument('path', type=Path)
+        s.add_argument('--api', metavar='FILES_OR_DATASET_URL',
+                       help='the only way to run PRIVATE: API key file/folder, or an existing private dataset URL')
         s.add_argument('--compute', choices=['cpu', 'gpu'], required=True)
         s.add_argument('--dataset', action='append', default=[])
         s.add_argument('--model', action='append', default=[])
@@ -283,6 +308,8 @@ def run_view(run, *, failed_over_from=None):
     if row['ref'] and row['version'] and row['accepted_at']:
         row['url'] = 'https://www.kaggle.com/code/' + row['ref']
     meta = run.get('metadata') or {}
+    row.update(visibility='private' if meta.get('is_private') is True else 'public',
+               api_dataset=run.get('api_dataset'), visibility_verified=run.get('visibility_verified'))
     row.update(accelerator=meta.get('machine_shape'), datasets=meta.get('dataset_sources', []),
                models=meta.get('model_sources', []), artifacts=run.get('artifacts', {}),
                routing={'mode': run.get('routing_mode') or 'auto',
@@ -384,8 +411,27 @@ def handle(args, root, adapter_factory, result, *, parser=None, env_map=None):
     if op in ('validate', 'submit'):
         from .inputs import prepare
         prepared = prepare(args.path, args.compute, args.dataset, args.model, args.timeout_seconds)
+        if args.api is not None:
+            from .apidata import classify_source, collect_files, known_kaggle_secrets
+            kind, value = classify_source(args.api)
+            if op == 'submit' and (args.key is None or args.timeout_seconds is None):
+                invalid('--api requires --key and --timeout-seconds.')
+            if op == 'submit' and args.tag is not None:
+                invalid('--tag cannot be combined with --api; use --account to pin the account.')
+            if op == 'validate':
+                api = {'mode': kind}
+                if kind == 'files':  # offline: environment and ~/.kaggle credentials are scanned
+                    secrets, credential_files = known_kaggle_secrets([])
+                    files, _ = collect_files(value, env_file=getattr(args, 'env_file', None),
+                                             secret_values=secrets, credential_files=credential_files)
+                    api['files'] = [{'name': f['name'], 'size': f['size']} for f in files]
+                else:
+                    api['ref'] = '/'.join(value).lower()
+                result['input'] = {**{k: v for k, v in prepared.items() if k not in ('body', 'fingerprint')},
+                                   'private': True, 'visibility': 'private', 'api': api}
+                return
         if op == 'validate':
-            result['input'] = {k: v for k, v in prepared.items() if k != 'body'}
+            result['input'] = {**{k: v for k, v in prepared.items() if k != 'body'}, 'visibility': 'public'}
             return
         if getattr(args, 'tail_log', None) is not None and (type(args.tail_log) is not int or args.tail_log < 0):
             invalid('Tail lines must be a non-negative integer.')
@@ -580,6 +626,27 @@ def handle(args, root, adapter_factory, result, *, parser=None, env_map=None):
                 raise RunnerError(e['code'], 'One or more synced accounts failed verification.', e['exit_code'])
             return
 
+    if op == 'api':
+        from .apidata import ApiDatasets
+        manager = ApiDatasets(store, engine())
+        apop = args.api_op
+        if apop == 'add':
+            result['api_dataset'] = manager.add(args.source, account_ref=args.account, compute=args.compute,
+                                                wait_seconds=args.wait_seconds, env_file=getattr(args, 'env_file', None))
+        elif apop == 'list':
+            result['api_datasets'] = manager.list(account_ref=args.account)
+        elif apop == 'check':
+            checks, check_errors = manager.check(args.ref, account_ref=args.account)
+            result['checks'], result['errors'], result['partial'] = checks, check_errors, bool(check_errors)
+            if check_errors:
+                order = {10: 0, 9: 1, 3: 2}
+                e = min(check_errors, key=lambda x: order.get(x['exit_code'], 2))
+                raise RunnerError(e['code'], 'One or more API dataset checks failed.', e['exit_code'])
+        elif apop == 'remove':
+            result['api_dataset'] = manager.remove(args.ref, account_ref=args.account)
+            result['removed'] = True
+        return
+
     if op == 'quota':
         qop = args.quota_op
         if qop == 'set':
@@ -738,10 +805,26 @@ def handle(args, root, adapter_factory, result, *, parser=None, env_map=None):
     if op == 'auth':
         result['verification'] = engine().verify(account)
     elif op == 'submit':
-        winner, settled, failed_over = engine().submit_routed(
-            prepared, key=args.key, account_ref=args.account, tag=args.tag,
-            strategy=args.strategy, failover=not args.no_failover, submitted_by=args.submitted_by,
-        )
+        if args.api is not None:
+            # The only private path: verify/create the private API dataset first, then pin the run to its account.
+            from .apidata import ApiDatasets, classify_source
+            from .inputs import prepare
+            kind, _ = classify_source(args.api)
+            api_view = ApiDatasets(store, engine()).add(
+                args.api, account_ref=args.account, compute=args.compute if kind == 'files' else None,
+                env_file=getattr(args, 'env_file', None))
+            result['api_dataset'] = api_view
+            prepared = prepare(args.path, args.compute, args.dataset, args.model, args.timeout_seconds,
+                               private=True, api_dataset=api_view['ref'])
+            winner, settled, failed_over = engine().submit_routed(
+                prepared, key=args.key, account_ref=api_view['account_id'], strategy=args.strategy,
+                failover=False, submitted_by=args.submitted_by,
+            )
+        else:
+            winner, settled, failed_over = engine().submit_routed(
+                prepared, key=args.key, account_ref=args.account, tag=args.tag,
+                strategy=args.strategy, failover=not args.no_failover, submitted_by=args.submitted_by,
+            )
         result['account'] = account_info(winner)
         result.update(run_id=settled['run_id'], run=run_view(settled, failed_over_from=failed_over))
         submission_result(settled)
@@ -981,7 +1064,7 @@ def human(data):
         for acc in data['accounts']:
             c, g = acc['pools']['cpu'], acc['pools']['gpu']
             lines.append(f"  account {acc['alias']} ({acc['username']}) enabled={acc['enabled']} draining={acc['draining']} CPU {c['occupied']}/{c['limit']} GPU {g['occupied']}/{g['limit']}")
-    for key in ('package', 'paths', 'fleet_summary', 'env_file_status', 'history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'sync', 'checks', 'summary', 'gc', 'member_quota', 'member_quotas', 'events', 'queue_actions', 'cancelled_run', 'resubmitted_run', 'run', 'runs', 'watch', 'download', 'log_tail', 'log_tails', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'next_action', 'errors', 'error'):
+    for key in ('api_dataset', 'api_datasets', 'package', 'paths', 'fleet_summary', 'env_file_status', 'history_filters', 'history_counts', 'matching_count', 'displayed_count', 'groups', 'sync', 'checks', 'summary', 'gc', 'member_quota', 'member_quotas', 'events', 'queue_actions', 'cancelled_run', 'resubmitted_run', 'run', 'runs', 'watch', 'download', 'log_tail', 'log_tails', 'recovery', 'retrieval', 'verification', 'input', 'quota', 'next_action', 'errors', 'error'):
         if key not in data or data[key] in ([], None):
             continue
         if key == 'runs':
